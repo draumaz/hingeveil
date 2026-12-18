@@ -56,7 +56,6 @@ adb -s <serial> logcat -d -s HingeVeilService HingeVeil
 
 - **`kuu/` (`draumaz/kuu`)**:
   - `dev-17` (`7f97d17`): `docs/kernel-port/HINGE_VEIL_PLAN.md` (2D directional dark hinge-emanation + `DisplayRotation.FoldController` rotation blocking).
-  - `3d-experiment` (`305bb2f`): `docs/kernel-port/HINGE_VEIL_PLAN.md` updated with the 3D perspective depth experiment.
 - **`/mnt/external/duo-de-a17/implementation_plans/`**:
   1. `turn-on-second-display-at-300-instead-of-215.md`
   2. `launch-app-on-tapped-panel-plan.md`

@@ -1,33 +1,37 @@
 # HingeVeil — Session Handoff
 
-_Last updated: 2026-12-17 ~18:54 PST_
+_Last updated: 2026-12-17 ~20:09 PST_
 
 ## 1. What HingeVeil Is
 
-**HingeVeil** (`xyz.draumaz.hingeveil`, at `/mnt/external/duo-de-a17/hingeveil`) is a lightweight Android app for the **Surface Duo 1** (Android 17 / Kuu `5.4.302-kuu-5.4+`) that masks the brief black screen / panel wake flicker as the hinge opens:
+**HingeVeil** (`xyz.draumaz.hingeveil`, at `/mnt/external/duo-de-a17/hingeveil`, branch `3d-experiment`) is a standalone prototype Android app for the **Surface Duo 1** (Android 17 / Kuu `5.4.302-kuu-5.4+`) that masks the brief black screen / panel wake flicker and adds a hinge-tracked glassy blur + 3D depth reveal/close across **`5° ↔ 145°`**:
 
-- When the display turns on from closed (`angle < 170°`), it immediately attaches a fullscreen `TYPE_ACCESSIBILITY_OVERLAY` window (renders **above Keyguard/lockscreen**, status bar, nav bar, and apps).
-- As the hinge traverses **`5° → 145°`** (opening) or **`145° → 5°`** (closing), it maps progress bidirectionally: lifts/applies a dark scrim (`alpha = (1 - t)^2.2`, subtle cool-black tint) while keeping heavy hardware SurfaceFlinger Gaussian blur (`FLAG_BLUR_BEHIND` + `setBlurBehindRadius()`, `KawaseDualFilterV2`, `300 px` default, `(1 - t)^0.72` curve) lingering for a glassy frosted reveal/close, interpolated via `Choreographer`.
-- Dismisses with a smooth ease-out fade when **either**:
-  - Opening reaches `≥ 142°` (`145°` target), **or**
-  - Hinge stops moving (`< 0.5°` delta for `stopTimeoutMs`, default `600 ms`, unless held nearly closed `≤ 12°` waiting for hall `SCREEN_OFF`).
-- Supports **Shizuku** (`dev.rikka.shizuku:api` + `provider` 13.1.5 + `ShellUserService` AIDL) and **Root (`su`)**, plus manual Accessibility Settings fallback.
+- **Overlay window**: fullscreen `TYPE_ACCESSIBILITY_OVERLAY` (renders **above Keyguard/lockscreen**, status bar, nav bar, and apps).
+- **Opening from sleep (`5° → 145°`)**:
+  - Attaches immediately on `ACTION_SCREEN_ON` (if last angle `< 140°`).
+  - Uses `FLAG_DIM_BEHIND` + `FLAG_BLUR_BEHIND` (`KawaseDualFilterV2`, `300 px` default, perceptually linear `inv^2.1` blur curve, `SMOOTHING_RATE = 8.5f`, `0.001f` dim threshold, `1 px / 0.005` live floor so WM `DimmerAnimationHelper` hits its zero-latency `setCurrentState()` fast path).
+  - Draws `HingeVeilView` on top: symmetric 5-stop dark gradient (`rgb(0,0,0)` / `rgb(2,3,5)`) + concentrated pure-black hinge crease shadow emanating from the center hinge (auto vertical in landscape, horizontal in portrait) + a matching 3D perspective book-fold black border that expands forward out of dark space to flush screen edges.
+- **Closing (`145° → 0°`) & Test Demo**:
+  - Detects active closing below `143°` (`≥ 4°` downward drop within `500 ms`, ignoring `180°–360°`).
+  - Captures the live screen via `AccessibilityService.takeScreenshot()` (`canTakeScreenshot="true"`), splits it along the center hinge, and renders both halves in **true 3D perspective** (`DepthSceneView` using `android.graphics.Camera`: `zDepth = inv^1.25 * 460`, symmetric `±24°` book-fold `rotateY`/`rotateX` pivoted at the hinge) over a pure black void with GPU `RenderEffect.createBlurEffect(blurPx * 0.42f)` + the dark hinge crease shadow on top.
+  - Holds dark near closed (`≤ 12°`) until `ACTION_SCREEN_OFF`; reopening or stopping mid-close (`600 ms`) smoothly swings back to clear.
+- **Dismissal**: clears with a cubic ease-out fade (`260 ms` default) at `≥ 142°` (`145°` target) or when hinge movement stops (`< 0.5°` for `600 ms`).
+- **Setup**: supports **Shizuku** (`dev.rikka.shizuku:api` + `provider` 13.1.5 + `ShellUserService` AIDL), **Root (`su`)**, and manual Accessibility Settings.
 
 ## 2. Project Layout & Build
 
-- Path: `/mnt/external/duo-de-a17/hingeveil`
+- Path: `/mnt/external/duo-de-a17/hingeveil` (local git repo on `3d-experiment`, no remote configured yet)
 - Stack: Pure Java 11, AGP `9.5.2`, Gradle `9.8.2` wrapper, `compileSdk 37`, `minSdk 31`, `targetSdk 37`, AIDL enabled, zero AndroidX bloat.
 - Key files:
-  - `app/src/main/AndroidManifest.xml` — declares `HingeVeilAccessibilityService`, `rikka.shizuku.ShizukuProvider` (`${applicationId}.shizuku`), and `<queries><package android:name="moe.shizuku.privileged.api" /></queries>`.
-  - `app/src/main/java/xyz/draumaz/hingeveil/HingeVeilAccessibilityService.java` — listens for `ACTION_SCREEN_ON`/`ACTION_SCREEN_OFF`, registers `Sensor.TYPE_HINGE_ANGLE` (`getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)`, `SENSOR_DELAY_FASTEST`) only while screen is on, unregisters on `SCREEN_OFF`.
-  - `app/src/main/java/xyz/draumaz/hingeveil/VeilOverlayController.java` — state machine (`IDLE`, `TRACKING`, `DEMO`, `FINISHING`), Choreographer smoothing (`SMOOTHING_RATE = 22f`), `Color.argb(scrimAlphaInt, 0, 0, 0)` + `lp.setBlurBehindRadius(blurPx)`.
-  - `app/src/main/java/xyz/draumaz/hingeveil/VeilPrefs.java` — `enabled`, `maxBlurPx` (300, range 20–500), `stopTimeoutMs` (600), `finishFadeMs` (260).
-  - `app/src/main/java/xyz/draumaz/hingeveil/RootHelper.java` — `su` check + shared `buildSetupCommand(Context)` (appends AccessibilityService without clobbering existing ones, grants `SYSTEM_ALERT_WINDOW`, Doze whitelist, `disable_window_blurs 0`).
-  - `app/src/main/java/xyz/draumaz/hingeveil/ShizukuHelper.java` + `ShellUserService.java` + `app/src/main/aidl/xyz/draumaz/hingeveil/IShellService.aidl` — Shizuku 13 `UserService` runner.
-  - `app/src/main/java/xyz/draumaz/hingeveil/MainActivity.java` — live status card, enable switch, tuning sliders, **Setup with Shizuku**, **Setup with Root**, **Test Veil Animation**, and manual Accessibility button.
+  - `app/src/main/AndroidManifest.xml` — `HingeVeilAccessibilityService`, `rikka.shizuku.ShizukuProvider` (`${applicationId}.shizuku`), `<queries><package android:name="moe.shizuku.privileged.api" /></queries>`.
+  - `app/src/main/res/xml/accessibility_service_config.xml` — includes `android:canTakeScreenshot="true"`.
+  - `app/src/main/java/xyz/draumaz/hingeveil/HingeVeilAccessibilityService.java` — `ACTION_SCREEN_ON`/`OFF`, `getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)` at `SENSOR_DELAY_FASTEST` (unregistered on `SCREEN_OFF`), and `takeScreenshot` provider.
+  - `app/src/main/java/xyz/draumaz/hingeveil/VeilOverlayController.java` — state machine (`IDLE`, `CAPTURING_FOR_CLOSE`, `TRACKING`, `DEMO`, `FINISHING`), `DepthSceneView` (3D `Camera` + `RenderEffect`), and `HingeVeilView` (dark hinge-emanation + 3D wake frame).
+  - `app/src/main/java/xyz/draumaz/hingeveil/VeilPrefs.java` — `enabled`, `maxBlurPx` (300, range 20–500, key `max_blur_px_v2`), `stopTimeoutMs` (600), `finishFadeMs` (260).
+  - `app/src/main/java/xyz/draumaz/hingeveil/RootHelper.java`, `ShizukuHelper.java`, `ShellUserService.java`, `IShellService.aidl`, `MainActivity.java`.
 
 ### Build & Install Commands
-Always pass `-s <serial>` to `adb` (multiple devices are connected; Duo serial: `adb-900225303067-HgY6Yp._adb-tls-connect._tcp`).
+Always pass `-s <serial>` to `adb` (multiple devices connected; verify Duo serial via `adb devices -l`).
 
 ```bash
 cd /mnt/external/duo-de-a17/hingeveil
@@ -38,24 +42,24 @@ adb -s <serial> logcat -d -s HingeVeilService HingeVeil
 
 ## 3. Current State & Pending Verification
 
-- **Verified:**
-  - Builds cleanly (`./gradlew assembleDebug`, ~2–5s).
-  - Installed on Surface Duo; `HingeVeilAccessibilityService` is enabled and connected (`hingeSensor=true`).
-  - `ShizukuProvider` + `queriesPackages=[moe.shizuku.privileged.api]` verified via `dumpsys package xyz.draumaz.hingeveil`.
-  - Fixed premature dismiss bug (old non-wakeup sensor at `SENSOR_DELAY_GAME` delivered ~380 ms gaps that tripped the 350 ms idle timer at ~20°). Switched to `getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)` + `SENSOR_DELAY_FASTEST`, `START_ANGLE_DEG = 5f`, `MOTION_THRESHOLD_DEG = 0.5f`, `DEFAULT_STOP_TIMEOUT_MS = 600`.
-- **Pending user hardware verification:**
-  - User has NOT yet tested the latest build (`18:52:40` install) on a full `0° → 180°` unfold sweep.
-  - **First thing to check if blur/tracking still feels off:**
-    1. Run `adb -s <serial> logcat -d -s HingeVeilService HingeVeil` after an unfold to see `First wake hinge sample`, `Hinge motion armed`, and `Veil finishing from progress=... (lastAngle=...)`.
-    2. Note: if the user already opened `MainActivity` before `DEFAULT_STOP_TIMEOUT_MS` was bumped from 350 → 600 ms, `SharedPreferences` only stores `stop_timeout_ms` if the user moved the slider; otherwise it reads the new `600 ms` default.
-    3. Verify visually via **Test Veil Animation** whether `FLAG_BLUR_BEHIND` + `setBlurBehindRadius()` renders a visible Gaussian blur on the Duo (if `windowManager.isCrossWindowBlurEnabled()` is `false` or blur looks faint, check `settings get global disable_window_blurs` and whether `WindowManager.LayoutParams.setBlurBehindRadius` needs `dimAmount` or `backgroundBlurRadius` on Android 17).
-    4. Consider adding a `Log.d` (throttled every ~100 ms) of `angle -> progress / blurPx / alpha` if further tuning is needed.
-    5. Verify Shizuku authorization flow end-to-end on device (the Duo's current `system.img` is not rooted).
+- **Verified on hardware**:
+  - Bidirectional `5° ↔ 145°` smoothed `FLAG_DIM_BEHIND` + `FLAG_BLUR_BEHIND` + dark hinge-emanating `HingeVeilView` verified and approved by user.
+  - Shizuku `ShizukuProvider` + `queriesPackages` verified via `dumpsys package`.
+- **Built, pending hardware install/test**:
+  - Latest 3D perspective APK (`app/build/outputs/apk/debug/app-debug.apk`, `BUILD SUCCESSFUL`) has **not yet been installed** (user asked to hold off on install; Duo was asleep/offline on wireless ADB).
+  - Verify on device:
+    1. `takeScreenshot` latency and visual feel of `DepthSceneView` during `145° → 0°` close and **Test Veil Animation** (check `logcat -d -s HingeVeil` for `3dBitmap=true`).
+    2. Visual feel of the 3D perspective wake frame during `5° → 145°` open.
+    3. Tune `MAX_Z_DEPTH` (`460f`), `MAX_FOLD_TILT_DEG` (`24f`), `camera.setLocation(0, 0, -14f)`, or `effectBlur` scale (`0.42f`) based on user feedback.
 
-## 4. Other Artifacts Created This Session (`/mnt/external/duo-de-a17/implementation_plans/`)
+## 4. Related Branches & ROM Plans
 
-Four Kuu ROM implementation plans are ready for handoff:
-1. `implementation_plans/turn-on-second-display-at-300-instead-of-215.md` — Power second panel on at 300° (330° hysteresis) in `PostureProcessorService.kt`.
-2. `implementation_plans/launch-app-on-tapped-panel-plan.md` — Enable & harden existing `DuoDisplayAreaPolicyProvider` (`0008`/`0015`) + remove conflicting `Launcher3/ActivityOptionsWrapper` freeform override + Taskbar `sourceBounds`.
-3. `implementation_plans/remove-peek-mode-plan.md` — Full removal inventory across `PostureProcessor`, `treble_app`, `device/phh/treble`, and `vendor/gapps`.
-4. `implementation_plans/fix-hall-closed-spam-plan.md` — Edge-gate `HallSensorListener` in `PostureProcessorService.kt` to stop ~1–2 Hz `hall value: 0` / `goToSleep` / sensor-deregister spam while closed.
+- **`kuu/` (`draumaz/kuu`)**:
+  - `dev-17` (`7f97d17`): `docs/kernel-port/HINGE_VEIL_PLAN.md` (2D directional dark hinge-emanation + `DisplayRotation.FoldController` rotation blocking).
+  - `3d-experiment` (`305bb2f`): `docs/kernel-port/HINGE_VEIL_PLAN.md` updated with the 3D perspective depth experiment.
+- **`/mnt/external/duo-de-a17/implementation_plans/`**:
+  1. `turn-on-second-display-at-300-instead-of-215.md`
+  2. `launch-app-on-tapped-panel-plan.md`
+  3. `remove-peek-mode-plan.md`
+  4. `fix-hall-closed-spam-plan.md`
+  5. `hinge-veil-rom-integration-plan.md` (mirror of `kuu` `dev-17` `HINGE_VEIL_PLAN.md`)

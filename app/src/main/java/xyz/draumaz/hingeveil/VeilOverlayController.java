@@ -69,6 +69,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
 
     private FrameLayout rootContainer;
     private DepthSceneView depthSceneView;
+    private WakeFrameView wakeFrameView;
     private HingeVeilView veilView;
     private WindowManager.LayoutParams layoutParams;
     private boolean attached = false;
@@ -385,23 +386,28 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         if (has3dScene) {
             // Render the live screenshot falling back/forward in true 3D perspective + GPU RenderEffect blur.
             depthSceneView.setDepthAndBlur(inv, blurPx);
-            veilView.setVeilIntensity(inv, false);
+            veilView.setVeilIntensity(inv);
         } else {
-            // Live underlying screen with hardware SurfaceFlinger blur + 3D receding perspective frame + hinge gradient.
-            float baseDim = (float) Math.pow(inv, 2.6) * 0.45f;
+            // Live underlying screen with hardware SurfaceFlinger blur + blurred 3D perspective wake frame + hinge gradient.
+            // Boost opening Kawase blur slightly (1.35x, inv^1.75) to match DepthSceneView's RenderEffect softness on close.
+            int openBlurPx = Math.round(prefs.getMaxBlurPx() * 1.35f * (float) Math.pow(inv, 1.75));
+            float baseDim = (float) Math.pow(inv, 2.5) * 0.48f;
             if (state == State.TRACKING) {
-                blurPx = Math.max(1, blurPx);
+                openBlurPx = Math.max(1, openBlurPx);
                 baseDim = Math.max(0.005f, baseDim);
             }
-            veilView.setVeilIntensity(inv, true);
+            if (wakeFrameView != null) {
+                wakeFrameView.setDepthAndBlur(inv, blurPx);
+            }
+            veilView.setVeilIntensity(inv);
 
-            boolean blurChanged = blurPx != lastAppliedBlurPx;
+            boolean blurChanged = openBlurPx != lastAppliedBlurPx;
             boolean dimChanged = Math.abs(baseDim - lastAppliedDim) >= 0.001f;
             if (forceLayout || blurChanged || dimChanged) {
-                lastAppliedBlurPx = blurPx;
+                lastAppliedBlurPx = openBlurPx;
                 lastAppliedDim = baseDim;
                 layoutParams.dimAmount = baseDim;
-                layoutParams.setBlurBehindRadius(blurPx);
+                layoutParams.setBlurBehindRadius(openBlurPx);
                 try {
                     windowManager.updateViewLayout(rootContainer, layoutParams);
                 } catch (Exception e) {
@@ -419,14 +425,20 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         container.setBackgroundColor(has3d ? Color.BLACK : Color.TRANSPARENT);
 
         DepthSceneView sceneView = null;
+        WakeFrameView frameView = null;
         if (has3d) {
             sceneView = new DepthSceneView(context, bmp);
             container.addView(sceneView, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            frameView = new WakeFrameView(context);
+            frameView.setDepthAndBlur(initialDim > 0.3f ? 1f : 0f, initialBlurPx);
+            container.addView(frameView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
 
         HingeVeilView overlayView = new HingeVeilView(context);
-        overlayView.setVeilIntensity(initialDim > 0.3f ? 1f : 0f, !has3d);
+        overlayView.setVeilIntensity(initialDim > 0.3f ? 1f : 0f);
         container.addView(overlayView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -457,6 +469,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             windowManager.addView(container, lp);
             rootContainer = container;
             depthSceneView = sceneView;
+            wakeFrameView = frameView;
             veilView = overlayView;
             layoutParams = lp;
             capturedBitmap = bmp;
@@ -487,6 +500,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
         rootContainer = null;
         depthSceneView = null;
+        wakeFrameView = null;
         veilView = null;
         layoutParams = null;
         attached = false;
@@ -622,32 +636,100 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     /**
-     * Renders the directional dark gradient & hinge crease shadow emanating from the center hinge,
-     * plus a matching 3D perspective receding black frame during live-backdrop wake (when no 3D
-     * screenshot is active) so opening smoothly expands forward out of dark 3D space.
+     * Renders the 3D perspective book-fold black border during live wake OPEN with the exact same
+     * GPU RenderEffect Gaussian blur used by DepthSceneView on CLOSE, eliminating any sharp edges.
      */
-    private static final class HingeVeilView extends View {
-        private final Paint gradientPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint creasePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final class WakeFrameView extends View {
         private final Paint framePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path framePath = new Path();
         private float intensity = 0f;
-        private boolean drawDepthFrame = false;
+        private int appliedRenderBlur = -1;
 
-        HingeVeilView(Context context) {
+        WakeFrameView(Context context) {
             super(context);
             setWillNotDraw(false);
             framePaint.setColor(Color.BLACK);
             framePaint.setStyle(Paint.Style.FILL);
         }
 
-        void setVeilIntensity(float inv, boolean withDepthFrame) {
+        void setDepthAndBlur(float inv, int blurPx) {
             float clamped = clamp01(inv);
-            if (Math.abs(clamped - intensity) < 0.0005f && withDepthFrame == drawDepthFrame) {
+            // Match DepthSceneView's RenderEffect blur radius (with a generous soft feather floor so edges never look sharp).
+            int effectBlur = clamped <= 0.001f ? 0 : Math.max(18, Math.round(blurPx * 0.42f));
+            if (effectBlur != appliedRenderBlur) {
+                appliedRenderBlur = effectBlur;
+                if (effectBlur >= 1) {
+                    setRenderEffect(RenderEffect.createBlurEffect(
+                            effectBlur, effectBlur, Shader.TileMode.CLAMP));
+                } else {
+                    setRenderEffect(null);
+                }
+            }
+            if (Math.abs(clamped - intensity) >= 0.0005f) {
+                intensity = clamped;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0 || intensity <= 0.001f) {
+                return;
+            }
+            boolean verticalHinge = w >= h;
+            float depth = (float) Math.pow(intensity, 1.35);
+            float outerInsetX = w * 0.09f * depth;
+            float outerInsetY = h * 0.11f * depth;
+            float hingeInsetY = h * 0.04f * depth;
+            float hingeInsetX = w * 0.04f * depth;
+
+            if (outerInsetX > 0.5f || outerInsetY > 0.5f) {
+                framePath.reset();
+                framePath.setFillType(Path.FillType.EVEN_ODD);
+                framePath.addRect(0f, 0f, w, h, Path.Direction.CW);
+                if (verticalHinge) {
+                    framePath.moveTo(outerInsetX, outerInsetY);
+                    framePath.lineTo(w * 0.5f, hingeInsetY);
+                    framePath.lineTo(w - outerInsetX, outerInsetY);
+                    framePath.lineTo(w - outerInsetX, h - outerInsetY);
+                    framePath.lineTo(w * 0.5f, h - hingeInsetY);
+                    framePath.lineTo(outerInsetX, h - outerInsetY);
+                    framePath.close();
+                } else {
+                    framePath.moveTo(outerInsetX, outerInsetY);
+                    framePath.lineTo(w - outerInsetX, outerInsetY);
+                    framePath.lineTo(w - hingeInsetX, h * 0.5f);
+                    framePath.lineTo(w - outerInsetX, h - outerInsetY);
+                    framePath.lineTo(outerInsetX, h - outerInsetY);
+                    framePath.lineTo(hingeInsetX, h * 0.5f);
+                    framePath.close();
+                }
+                canvas.drawPath(framePath, framePaint);
+            }
+        }
+    }
+
+    /**
+     * Renders the directional dark gradient & hinge crease shadow emanating from the center hinge.
+     */
+    private static final class HingeVeilView extends View {
+        private final Paint gradientPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint creasePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float intensity = 0f;
+
+        HingeVeilView(Context context) {
+            super(context);
+            setWillNotDraw(false);
+        }
+
+        void setVeilIntensity(float inv) {
+            float clamped = clamp01(inv);
+            if (Math.abs(clamped - intensity) < 0.0005f) {
                 return;
             }
             intensity = clamped;
-            drawDepthFrame = withDepthFrame;
             invalidate();
         }
 
@@ -700,41 +782,6 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                         : new LinearGradient(0f, 0f, 0f, h, creaseColors, creaseStops, Shader.TileMode.CLAMP);
                 creasePaint.setShader(creaseShader);
                 canvas.drawRect(0f, 0f, w, h, creasePaint);
-            }
-
-            // On live wake OPEN (no 3D screenshot), draw a subtle 3D perspective book-fold black border
-            // that expands forward out of dark space to flush screen edges as the hinge opens to 145°.
-            if (drawDepthFrame) {
-                float depth = (float) Math.pow(inv, 1.35);
-                float outerInsetX = w * 0.09f * depth;
-                float outerInsetY = h * 0.11f * depth;
-                float hingeInsetY = h * 0.04f * depth;
-                float hingeInsetX = w * 0.04f * depth;
-
-                if (outerInsetX > 0.5f || outerInsetY > 0.5f) {
-                    framePath.reset();
-                    framePath.setFillType(Path.FillType.EVEN_ODD);
-                    framePath.addRect(0f, 0f, w, h, Path.Direction.CW);
-                    if (verticalHinge) {
-                        // Perspective double-panel trapezoid pinched gently outward, wider at hinge
-                        framePath.moveTo(outerInsetX, outerInsetY);
-                        framePath.lineTo(w * 0.5f, hingeInsetY);
-                        framePath.lineTo(w - outerInsetX, outerInsetY);
-                        framePath.lineTo(w - outerInsetX, h - outerInsetY);
-                        framePath.lineTo(w * 0.5f, h - hingeInsetY);
-                        framePath.lineTo(outerInsetX, h - outerInsetY);
-                        framePath.close();
-                    } else {
-                        framePath.moveTo(outerInsetX, outerInsetY);
-                        framePath.lineTo(w - outerInsetX, outerInsetY);
-                        framePath.lineTo(w - hingeInsetX, h * 0.5f);
-                        framePath.lineTo(w - outerInsetX, h - outerInsetY);
-                        framePath.lineTo(outerInsetX, h - outerInsetY);
-                        framePath.lineTo(hingeInsetX, h * 0.5f);
-                        framePath.close();
-                    }
-                    canvas.drawPath(framePath, framePaint);
-                }
             }
         }
     }

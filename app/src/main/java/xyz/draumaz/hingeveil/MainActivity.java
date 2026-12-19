@@ -256,6 +256,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
         powerTestBtn.setOnClickListener(v -> triggerPowerClosePreview());
         root.addView(powerTestBtn, buttonParams());
 
+        Button curlTestBtn = makeButton("Test Panel Curl Animation (Fold-Back)", 0xFF6B4E9E);
+        curlTestBtn.setOnClickListener(v -> triggerCurlPreview());
+        root.addView(curlTestBtn, buttonParams());
+
         Button a11yBtn = makeButton("Open Accessibility Settings (Manual)", 0xFF2A2F38);
         a11yBtn.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         root.addView(a11yBtn, buttonParams());
@@ -327,6 +331,19 @@ public final class MainActivity extends Activity implements SensorEventListener 
         }
         if (Settings.canDrawOverlays(this)) {
             fallbackDemoController.playPowerClosePreview();
+        } else {
+            Toast.makeText(this, "Enable via Root or Accessibility Settings first", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void triggerCurlPreview() {
+        HingeVeilAccessibilityService svc = HingeVeilAccessibilityService.getInstance();
+        if (svc != null) {
+            svc.playCurlPreview();
+            return;
+        }
+        if (Settings.canDrawOverlays(this)) {
+            fallbackDemoController.playCurlPreview();
         } else {
             Toast.makeText(this, "Enable via Root or Accessibility Settings first", Toast.LENGTH_LONG).show();
         }

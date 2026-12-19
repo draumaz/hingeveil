@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.database.ContentObserver;
 import android.graphics.Bitmap;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -14,10 +15,14 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * AccessibilityService hosting the TYPE_ACCESSIBILITY_OVERLAY veil so it renders above
@@ -29,12 +34,20 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
     private static volatile HingeVeilAccessibilityService sInstance;
 
     private static final long SLEEP_WATCHDOG_MS = 1800L;
+    private static final String KEY_DUO_COMPOSITION = "duo_display_composition";
 
     private VeilOverlayController overlayController;
     private VeilPrefs prefs;
     private PowerKeyBridge powerKeyBridge;
     private final Handler watchdogHandler = new Handler(Looper.getMainLooper());
     private Runnable sleepWatchdog;
+    private final ExecutorService screenshotExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "hv-screenshot");
+        t.setDaemon(true);
+        return t;
+    });
+    private ContentObserver compositionObserver;
+    private int lastObservedComposition = -1;
     private SensorManager sensorManager;
     private Sensor hingeSensor;
     private boolean hingeRegistered = false;
@@ -111,6 +124,7 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
                         && prefs.isPowerKeyEnabled()) {
                     powerKeyBridge.onScreenOn();
                 }
+                notifyComposition();
             } else if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
                 Log.d(TAG, "ACTION_SCREEN_OFF");
                 cancelSleepWatchdog();
@@ -149,6 +163,12 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         }
     }
 
+    public void playCurlPreview() {
+        if (overlayController != null) {
+            overlayController.playCurlPreview();
+        }
+    }
+
     public String getPowerKeyStatus() {
         PowerKeyBridge b = powerKeyBridge;
         return b != null ? b.getStatus() : "INACTIVE (service not connected)";
@@ -176,16 +196,21 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         overlayController = new VeilOverlayController(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY);
         overlayController.setPowerListener(powerCloseListener);
         overlayController.setScreenshotProvider(callback -> {
+            final long tReq = SystemClock.uptimeMillis();
             try {
-                takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor, new TakeScreenshotCallback() {
                     @Override
                     public void onSuccess(ScreenshotResult screenshot) {
                         Bitmap hw = null;
                         try {
+                            long tCb = SystemClock.uptimeMillis();
                             hw = Bitmap.wrapHardwareBuffer(screenshot.getHardwareBuffer(), screenshot.getColorSpace());
                             if (hw != null) {
                                 // Copy to a dedicated hardware bitmap before closing the ScreenshotResult buffer.
                                 Bitmap copy = hw.copy(Bitmap.Config.HARDWARE, false);
+                                Log.d(TAG, "takeScreenshot latency: capture=" + (tCb - tReq)
+                                        + "ms copy=" + (SystemClock.uptimeMillis() - tCb)
+                                        + "ms size=" + copy.getWidth() + "x" + copy.getHeight());
                                 callback.onScreenshot(copy);
                             } else {
                                 callback.onScreenshot(null);
@@ -238,6 +263,7 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         if (prefs.isEnabled() && prefs.isPowerKeyEnabled()) {
             powerKeyBridge.start();
         }
+        registerCompositionObserver();
         Log.i(TAG, "HingeVeilAccessibilityService connected (hingeSensor=" + (hingeSensor != null) + ")");
     }
 
@@ -258,6 +284,14 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
     public void onDestroy() {
         sInstance = null;
         cancelSleepWatchdog();
+        if (compositionObserver != null) {
+            try {
+                getContentResolver().unregisterContentObserver(compositionObserver);
+            } catch (Throwable ignored) {
+            }
+            compositionObserver = null;
+        }
+        screenshotExecutor.shutdown();
         try {
             unregisterReceiver(screenReceiver);
         } catch (Exception ignored) {
@@ -291,6 +325,41 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         if (sleepWatchdog != null) {
             watchdogHandler.removeCallbacks(sleepWatchdog);
             sleepWatchdog = null;
+        }
+    }
+
+    private void registerCompositionObserver() {
+        if (compositionObserver == null) {
+            compositionObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    notifyComposition();
+                }
+            };
+            try {
+                getContentResolver().registerContentObserver(
+                        Settings.Global.getUriFor(KEY_DUO_COMPOSITION), false, compositionObserver);
+            } catch (Throwable t) {
+                Log.w(TAG, "composition observer failed", t);
+            }
+        }
+        notifyComposition();
+    }
+
+    private void notifyComposition() {
+        int comp;
+        try {
+            comp = Settings.Global.getInt(getContentResolver(), KEY_DUO_COMPOSITION, -1);
+        } catch (Throwable t) {
+            comp = -1;
+        }
+        if (comp < 0) return;
+        if (comp != lastObservedComposition) {
+            lastObservedComposition = comp;
+            Log.d(TAG, "duo_display_composition=" + comp);
+            if (overlayController != null) {
+                overlayController.onDisplayCompositionChanged(comp);
+            }
         }
     }
 

@@ -38,6 +38,13 @@ The standalone app now also takes over power-button screen off/on:
 - **On**: on `ACTION_SCREEN_OFF` the overlay is kept attached as a fully-dark `DORMANT` layer and the power-off 3D screenshot is cached so the first lit frame is covered; on `ACTION_SCREEN_ON` the reveal waits for display ON + settle and plays the reverse 3D unfold (`DepthSceneView`) of the cached frame (fresh wake screenshot if locked/no cache, non-3D fallback), while hinge-closed wakes keep angle `TRACKING`. The helper is ungrabbed while screen off so the physical key wakes stock.
 - **ROM port**: replace the evdev daemon with a `PhoneWindowManager`/`PowerManagerService` hook before `sleepDefaultDisplayFromPowerButton` (play `POWER_CLOSING`, then `goToSleep`) and pre-attach/keep the dormant veil before waking; keep the same controller states/durations. Preserve long-press power menu, Power+VolumeDown screenshot, and multi-press behaviors.
 
+### Folded-Back Single-Panel Curl / Uncurl
+
+Standalone `HingeVeil` also animates the 180° ↔ 360° folded-back range using the Kuu `duo_display_composition` setting:
+- **Curl (dual → single)**: angle rises past ~192°; `CurlSceneView` keeps the stationary half flat and rotates the second panel backward around the hinge (angle 180°→300° → curl 0→1) with blur/crease/fade; when composition switches to single (0/1), overlay hides synchronously and a dark single-screen reveal covers the relayout/launcher restart.
+- **Uncurl (single → dual)**: composition 0/1 → 2 triggers a curtain over the returning panel + fresh dual screenshot + reverse 460 ms 3D uncurl, falling back to a curtain fade.
+- **ROM port**: PostureProcessor already owns the composition switch; in ROM it can drive the same controller states directly before `setForcedDisplaySize`/`setComposition` (start curl ahead of the switch, reveal after; start uncurl on promote) instead of observing `duo_display_composition` and overlay resize.
+
 ## 3. Companion ROM Changes
 
 1. **Block screen rotation while hinge is in motion** (`aosp/packages/thain/rro_overlays/DuoDisplayFeaturesOverlay/res/values/config.xml`):

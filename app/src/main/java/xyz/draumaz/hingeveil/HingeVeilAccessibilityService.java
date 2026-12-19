@@ -10,7 +10,10 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 import android.view.WindowManager;
@@ -25,11 +28,73 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
 
     private static volatile HingeVeilAccessibilityService sInstance;
 
+    private static final long SLEEP_WATCHDOG_MS = 1800L;
+
     private VeilOverlayController overlayController;
+    private VeilPrefs prefs;
+    private PowerKeyBridge powerKeyBridge;
+    private final Handler watchdogHandler = new Handler(Looper.getMainLooper());
+    private Runnable sleepWatchdog;
     private SensorManager sensorManager;
     private Sensor hingeSensor;
     private boolean hingeRegistered = false;
     private volatile float lastKnownAngle = -1f;
+
+    private final PowerKeyBridge.Listener powerKeyListener = new PowerKeyBridge.Listener() {
+        @Override
+        public void onPowerShortPress() {
+            Log.d(TAG, "Power key short press (intercepted)");
+            if (overlayController == null || prefs == null || !prefs.isEnabled()) return;
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null && !pm.isInteractive()) return;
+            if (overlayController.isPowerClosing()) {
+                // Second press during the close animation: abort and replay a double-tap to system.
+                cancelSleepWatchdog();
+                overlayController.abortPowerClose();
+                if (powerKeyBridge != null) powerKeyBridge.requestDoubleTapReplay();
+            } else {
+                overlayController.onPowerOffRequested();
+            }
+        }
+
+        @Override
+        public void onPowerLongPress() {
+            Log.d(TAG, "Power key long press (power menu replayed by daemon)");
+            cancelSleepWatchdog();
+            if (overlayController != null) overlayController.abortPowerClose();
+        }
+
+        @Override
+        public void onPowerChord() {
+            Log.d(TAG, "Power+VolumeDown chord (screenshot replayed by daemon)");
+            cancelSleepWatchdog();
+            if (overlayController != null) overlayController.abortPowerClose();
+        }
+    };
+
+    private final VeilOverlayController.PowerListener powerCloseListener =
+            new VeilOverlayController.PowerListener() {
+                @Override
+                public void onPowerCloseComplete() {
+                    boolean sent = powerKeyBridge != null && powerKeyBridge.requestSleep();
+                    if (!sent) {
+                        Log.w(TAG, "Sleep request failed: daemon unavailable, revealing");
+                        if (overlayController != null) overlayController.abortPowerClose();
+                        return;
+                    }
+                    Log.d(TAG, "Power-off curtain complete, sleep injected");
+                    armSleepWatchdog();
+                }
+
+                @Override
+                public void onPowerCloseFailed() {
+                    Log.w(TAG, "Power-off overlay failed, replaying power press");
+                    boolean replayed = powerKeyBridge != null && powerKeyBridge.replayShortPress();
+                    if (!replayed && overlayController != null) {
+                        overlayController.abortPowerClose();
+                    }
+                }
+            };
 
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
         @Override
@@ -37,12 +102,21 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
             if (intent == null || intent.getAction() == null) return;
             if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
                 Log.d(TAG, "ACTION_SCREEN_ON (lastKnownAngle=" + lastKnownAngle + ")");
+                cancelSleepWatchdog();
                 registerHingeSensor();
                 if (overlayController != null) {
                     overlayController.onScreenOn(lastKnownAngle);
                 }
+                if (powerKeyBridge != null && prefs != null && prefs.isEnabled()
+                        && prefs.isPowerKeyEnabled()) {
+                    powerKeyBridge.onScreenOn();
+                }
             } else if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
                 Log.d(TAG, "ACTION_SCREEN_OFF");
+                cancelSleepWatchdog();
+                if (powerKeyBridge != null) {
+                    powerKeyBridge.onScreenOff();
+                }
                 if (overlayController != null) {
                     overlayController.onScreenOff();
                 }
@@ -69,11 +143,38 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         }
     }
 
+    public void playPowerClosePreview() {
+        if (overlayController != null) {
+            overlayController.playPowerClosePreview();
+        }
+    }
+
+    public String getPowerKeyStatus() {
+        PowerKeyBridge b = powerKeyBridge;
+        return b != null ? b.getStatus() : "INACTIVE (service not connected)";
+    }
+
+    /** Called by MainActivity when the power-button toggle changes. */
+    public void refreshFromPrefs() {
+        if (powerKeyBridge == null || prefs == null) return;
+        if (prefs.isEnabled() && prefs.isPowerKeyEnabled()) {
+            powerKeyBridge.start();
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null && pm.isInteractive()) {
+                powerKeyBridge.refreshGrabState();
+            }
+        } else {
+            powerKeyBridge.onScreenOff();
+        }
+    }
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         sInstance = this;
+        prefs = new VeilPrefs(this);
         overlayController = new VeilOverlayController(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY);
+        overlayController.setPowerListener(powerCloseListener);
         overlayController.setScreenshotProvider(callback -> {
             try {
                 takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
@@ -131,6 +232,12 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         if (pm != null && pm.isInteractive()) {
             registerHingeSensor();
         }
+
+        powerKeyBridge = new PowerKeyBridge(this, powerKeyListener,
+                () -> prefs != null && prefs.isEnabled() && prefs.isPowerKeyEnabled());
+        if (prefs.isEnabled() && prefs.isPowerKeyEnabled()) {
+            powerKeyBridge.start();
+        }
         Log.i(TAG, "HingeVeilAccessibilityService connected (hingeSensor=" + (hingeSensor != null) + ")");
     }
 
@@ -141,24 +248,50 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
 
     @Override
     public void onInterrupt() {
+        cancelSleepWatchdog();
         if (overlayController != null) {
-            overlayController.onScreenOff();
+            overlayController.destroy();
         }
     }
 
     @Override
     public void onDestroy() {
         sInstance = null;
+        cancelSleepWatchdog();
         try {
             unregisterReceiver(screenReceiver);
         } catch (Exception ignored) {
         }
         unregisterHingeSensor();
+        if (powerKeyBridge != null) {
+            powerKeyBridge.stop();
+            powerKeyBridge = null;
+        }
         if (overlayController != null) {
             overlayController.destroy();
             overlayController = null;
         }
         super.onDestroy();
+    }
+
+    private void armSleepWatchdog() {
+        cancelSleepWatchdog();
+        sleepWatchdog = () -> {
+            if (overlayController == null) return;
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (overlayController.isHoldingClosed() && pm != null && pm.isInteractive()) {
+                Log.w(TAG, "Sleep injection timed out; revealing veil to avoid stuck black screen");
+                overlayController.abortPowerClose();
+            }
+        };
+        watchdogHandler.postDelayed(sleepWatchdog, SLEEP_WATCHDOG_MS);
+    }
+
+    private void cancelSleepWatchdog() {
+        if (sleepWatchdog != null) {
+            watchdogHandler.removeCallbacks(sleepWatchdog);
+            sleepWatchdog = null;
+        }
     }
 
     private void registerHingeSensor() {

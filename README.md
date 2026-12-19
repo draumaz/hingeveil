@@ -11,6 +11,10 @@ Standalone prototype Android app (`xyz.draumaz.hingeveil`) for the **Surface Duo
   - Detects active closing below `143°` (`≥ 4°` drop within `500 ms`, ignoring folded-back `180°–360°`).
   - Captures the live display via `AccessibilityService.takeScreenshot()`, splits along the center hinge, and renders both halves in **true 3D perspective** (`DepthSceneView` via `android.graphics.Camera`: Z-depth recession into black space + symmetric `±24°` book-fold rotation around the hinge) with GPU `RenderEffect.createBlurEffect` + dark hinge crease shadow.
   - Holds dark near closed (`≤ 12°`) until `ACTION_SCREEN_OFF`; stopping mid-close (`600 ms`) or reopening smoothly swings back to clear.
+- **Power Button (`root` / `Shizuku`)**:
+  - **Screen off**: a tiny evdev helper (`app/src/main/cpp/hvkeyd.c`, prebuilt `app/src/main/assets/hvkeyd`) `EVIOCGRAB`s the `KEY_POWER` input node while interactive, so a short power press plays the same 3D `DepthSceneView` fold-to-black (~420 ms), then injects `KEYCODE_SLEEP`. Volume keys are forwarded, long-press replays the power menu, Power+Vol-Down replays screenshot, and a double press aborts the fold and replays a double-tap.
+  - **Screen on**: on `ACTION_SCREEN_OFF` a fully-dark dormant overlay is kept attached (above Keyguard/apps) and the power-off 3D frame is cached; on `ACTION_SCREEN_ON` the reveal waits for the display to actually report ON + settle (~120 ms), then plays the **reverse 3D unfold** (`DepthSceneView`, ~460 ms) of that cached frame (or a freshly captured wake screenshot when locked/no cache), falling back to the dark→clear blur/frame reveal. Hinge-closed wakes still use angle tracking.
+  - Rebuild the helper after editing C with `./gradlew rebuildKeyDaemon` (needs NDK).
 - **Zero-root / Root setup**:
   - Supports **Shizuku** (`dev.rikka.shizuku:api` + `provider` 13.1.5 + `ShellUserService` AIDL), **Root (`su`)**, or manual Accessibility Settings.
 

@@ -167,10 +167,33 @@ public final class MainActivity extends Activity implements SensorEventListener 
         enableSwitch.setChecked(prefs.isEnabled());
         enableSwitch.setOnCheckedChangeListener((btn, checked) -> {
             prefs.setEnabled(checked);
+            HingeVeilAccessibilityService svc = HingeVeilAccessibilityService.getInstance();
+            if (svc != null) svc.refreshFromPrefs();
             refreshStatus();
         });
         toggleRow.addView(enableSwitch);
         controlCard.addView(toggleRow);
+
+        LinearLayout powerRow = new LinearLayout(this);
+        powerRow.setOrientation(LinearLayout.HORIZONTAL);
+        powerRow.setGravity(Gravity.CENTER_VERTICAL);
+        powerRow.setPadding(0, dp(12), 0, 0);
+        TextView powerLabel = new TextView(this);
+        powerLabel.setText("Take Over Power Button (Off/On)");
+        powerLabel.setTextColor(Color.WHITE);
+        powerLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        powerRow.addView(powerLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch powerSwitch = new Switch(this);
+        powerSwitch.setChecked(prefs.isPowerKeyEnabled());
+        powerSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            prefs.setPowerKeyEnabled(checked);
+            HingeVeilAccessibilityService svc = HingeVeilAccessibilityService.getInstance();
+            if (svc != null) svc.refreshFromPrefs();
+            refreshStatus();
+        });
+        powerRow.addView(powerSwitch);
+        controlCard.addView(powerRow);
 
         // Max Blur slider (20..500 px)
         blurLabel = makeSliderLabel();
@@ -228,6 +251,10 @@ public final class MainActivity extends Activity implements SensorEventListener 
         Button testBtn = makeButton("Test Veil Animation (0° → 145°)", 0xFF2B8A6E);
         testBtn.setOnClickListener(v -> triggerDemo());
         root.addView(testBtn, buttonParams());
+
+        Button powerTestBtn = makeButton("Test Power-Off Animation (3D Fold)", 0xFF1F6F5C);
+        powerTestBtn.setOnClickListener(v -> triggerPowerClosePreview());
+        root.addView(powerTestBtn, buttonParams());
 
         Button a11yBtn = makeButton("Open Accessibility Settings (Manual)", 0xFF2A2F38);
         a11yBtn.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
@@ -292,6 +319,19 @@ public final class MainActivity extends Activity implements SensorEventListener 
         }
     }
 
+    private void triggerPowerClosePreview() {
+        HingeVeilAccessibilityService svc = HingeVeilAccessibilityService.getInstance();
+        if (svc != null) {
+            svc.playPowerClosePreview();
+            return;
+        }
+        if (Settings.canDrawOverlays(this)) {
+            fallbackDemoController.playPowerClosePreview();
+        } else {
+            Toast.makeText(this, "Enable via Root or Accessibility Settings first", Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void refreshStatus() {
         WindowManager wm = getSystemService(WindowManager.class);
         boolean blurSupported = wm != null && wm.isCrossWindowBlurEnabled();
@@ -307,13 +347,17 @@ public final class MainActivity extends Activity implements SensorEventListener 
                 "Veil Service:   %s\n" +
                 "Hinge Sensor:   %s\n" +
                 "Window Blur:    %s\n" +
-                "Veil Active:    %s",
+                "Veil Active:    %s\n" +
+                "Power Button:   %s",
                 shizukuState,
                 rootAvailable ? "YES" : "NO",
                 svcRunning ? "RUNNING (above lockscreen)" : "NOT ENABLED",
                 hasHinge ? hingeSensor.getName() : "MISSING",
                 blurSupported ? "ENABLED" : "OFF (enable blurs in system)",
-                prefs.isEnabled() ? "ON" : "OFF"
+                prefs.isEnabled() ? "ON" : "OFF",
+                (svcRunning ? HingeVeilAccessibilityService.getInstance().getPowerKeyStatus()
+                        : "INACTIVE (service not enabled)")
+                        + (prefs.isPowerKeyEnabled() ? "" : " [disabled]")
         );
         statusText.setText(summary);
     }

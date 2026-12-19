@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">HingeVeil</string>
-    <string name="accessibility_description">Draws a black-to-blurred Gaussian veil over the display (including lockscreen) as the Surface Duo hinge opens from 0° to 180°.</string>
+    <string name="accessibility_description">Draws a black-to-blurred Gaussian veil over the display (including lockscreen) as the Surface Duo hinge opens/closes and when the power button turns the screen on/off.</string>
 </resources>

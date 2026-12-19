@@ -1,5 +1,6 @@
 package xyz.draumaz.hingeveil;
 
+import android.app.KeyguardManager;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Camera;
@@ -13,11 +14,13 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RenderEffect;
 import android.graphics.Shader;
+import android.hardware.display.DisplayManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Choreographer;
+import android.view.Display;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -38,6 +41,21 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         void capture(ScreenshotCallback callback);
     }
 
+    public interface PowerListener {
+        /** Power-off curtain is fully dark; inject sleep now. */
+        void onPowerCloseComplete();
+
+        /** Could not attach the power-off overlay; let the system handle the key normally. */
+        void onPowerCloseFailed();
+    }
+
+    private static final int POWER_CLOSE_DURATION_MS = 420;
+    private static final int POWER_OPEN_DURATION_MS = 460;
+    // Wake broadcasts can arrive before the panel/backlight is actually visible; hold the dark
+    // dormant veil until the display reports ON, then wait a beat so the reveal is seen.
+    private static final int POWER_OPEN_DISPLAY_SETTLE_MS = 120;
+    private static final int POWER_OPEN_DISPLAY_TIMEOUT_MS = 1400;
+
     private static final float START_ANGLE_DEG = 5f;
     private static final float END_ANGLE_DEG = 145f;
     private static final float COMPLETE_ANGLE_DEG = 142f;
@@ -53,19 +71,40 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
 
     private enum State {
         IDLE,
+        DORMANT,
         CAPTURING_FOR_CLOSE,
         TRACKING,
+        POWER_CLOSING,
+        POWER_CLOSED,
+        POWER_OPENING,
         DEMO,
         FINISHING
     }
 
     private final Context context;
     private final WindowManager windowManager;
+    private final DisplayManager displayManager;
+    private final KeyguardManager keyguardManager;
     private final VeilPrefs prefs;
     private final int windowType;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private ScreenshotProvider screenshotProvider;
+    private PowerListener powerListener;
+    private boolean capturingForPowerClose = false;
+    private float powerCloseStartProgress = 1f;
+    private float powerOpenStartProgress = 0f;
+    private boolean previewPowerClose = false;
+    private boolean previewPendingReopen = false;
+    private boolean powerOpenWaitingForDisplay = false;
+    private boolean powerOpenWaitingForScreenshot = false;
+    private boolean powerOpenCaptureRequested = false;
+    private boolean powerOpenSawDisplayOn = false;
+    private long powerOpenDisplayOnMs = 0L;
+    private long powerOpenWaitStartMs = 0L;
+    private int powerOpenGeneration = 0;
+    private final Runnable powerOpenDisplayCheck = this::checkPowerOpenDisplay;
+    private final Runnable powerOpenScreenshotTimeout = this::onPowerOpenScreenshotTimeout;
 
     private FrameLayout rootContainer;
     private DepthSceneView depthSceneView;
@@ -74,6 +113,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private WindowManager.LayoutParams layoutParams;
     private boolean attached = false;
     private Bitmap capturedBitmap;
+    private Bitmap wakeSceneBitmap;
 
     private State state = State.IDLE;
     private float targetProgress = 0f;
@@ -101,6 +141,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     public VeilOverlayController(Context context, int windowType) {
         this.context = context;
         this.windowManager = context.getSystemService(WindowManager.class);
+        this.displayManager = context.getSystemService(DisplayManager.class);
+        this.keyguardManager = context.getSystemService(KeyguardManager.class);
         this.prefs = new VeilPrefs(context);
         this.windowType = windowType;
     }
@@ -109,33 +151,103 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         this.screenshotProvider = provider;
     }
 
+    public void setPowerListener(PowerListener listener) {
+        this.powerListener = listener;
+    }
+
     public boolean isShowing() {
         return attached;
     }
 
+    public boolean isPowerClosing() {
+        return capturingForPowerClose || state == State.POWER_CLOSING;
+    }
+
+    public boolean isHoldingClosed() {
+        return state == State.POWER_CLOSED;
+    }
+
     /**
      * Called immediately when ACTION_SCREEN_ON fires.
-     * Shows a solid black + max-blur veil if the Duo was closed (or angle unknown).
+     * Reuses the dormant dark overlay attached while the display was off: if the Duo was closed,
+     * tracks the hinge angle as before; otherwise (e.g. power-button wake while open) plays a
+     * scripted opening reveal taking over the stock screen-on animation.
      */
     public void onScreenOn(float lastKnownAngle) {
         mainHandler.post(() -> {
+            if (previewPendingReopen) {
+                previewPendingReopen = false;
+                recycleWakeScene();
+            }
             if (!prefs.isEnabled()) {
+                recycleWakeScene();
                 return;
             }
-            if (lastKnownAngle >= SKIP_IF_ALREADY_OPEN_DEG) {
-                Log.d(TAG, "Skip veil on wake; lastKnownAngle=" + lastKnownAngle);
-                return;
+            if (lastKnownAngle >= 0f && lastKnownAngle < SKIP_IF_ALREADY_OPEN_DEG) {
+                recycleWakeScene();
+                float initialProgress = angleToProgress(lastKnownAngle);
+                beginTrackingFromDormant(initialProgress);
+            } else {
+                Log.d(TAG, "Power/button wake (lastKnownAngle=" + lastKnownAngle
+                        + ", displayState=" + displayStateString() + "), scripted opening reveal");
+                startPowerOpening(0f, true);
             }
-            float initialProgress = angleToProgress(lastKnownAngle);
-            beginTracking(initialProgress);
         });
     }
 
+    /**
+     * ACTION_SCREEN_OFF: swap to a dormant fully-dark overlay kept attached while the display is
+     * off so the very first lit frame on the next wake is already covered (no stock wake flash).
+     */
     public void onScreenOff() {
         mainHandler.post(() -> {
             idleAnchorAngle = -1f;
             idleAnchorTimeMs = 0L;
-            dismissImmediately();
+            previewPendingReopen = false;
+            if (!prefs.isEnabled()) {
+                recycleWakeScene();
+                dismissImmediately();
+                return;
+            }
+            enterDormant();
+        });
+    }
+
+    /** Short power-button press intercepted while interactive: play the 3D fold-to-black. */
+    public void onPowerOffRequested() {
+        mainHandler.post(() -> {
+            if (!prefs.isEnabled()) {
+                if (powerListener != null) powerListener.onPowerCloseFailed();
+                return;
+            }
+            startPowerClosing();
+        });
+    }
+
+    /** Abort a running power-off animation (sleep failed, long press, chord, second press). */
+    public void abortPowerClose() {
+        mainHandler.post(() -> {
+            if (capturingForPowerClose) {
+                capturingForPowerClose = false;
+                if (state == State.CAPTURING_FOR_CLOSE) state = State.IDLE;
+                return;
+            }
+            if (state == State.POWER_CLOSING || state == State.POWER_CLOSED) {
+                startPowerOpening(state == State.POWER_CLOSED ? 0f : clamp01(displayProgress), false);
+            }
+        });
+    }
+
+    /** Preview the power-button 3D fold-to-black and reveal right from MainActivity. */
+    public void playPowerClosePreview() {
+        mainHandler.post(() -> {
+            Choreographer.getInstance().removeFrameCallback(this);
+            if (screenshotProvider != null) {
+                screenshotProvider.capture(bmp -> mainHandler.post(
+                        () -> startPowerClosingWithBitmap(bmp, 1f, true)));
+            } else {
+                startPowerClosingWithBitmap(null, 1f, true);
+            }
         });
     }
 
@@ -239,7 +351,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     public void destroy() {
-        mainHandler.post(this::dismissImmediately);
+        mainHandler.post(() -> {
+            previewPendingReopen = false;
+            recycleWakeScene();
+            dismissImmediately();
+        });
     }
 
     private void beginTracking(float initialProgress) {
@@ -249,7 +365,22 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         float initDim = Math.max(0.005f, (float) Math.pow(inv, 2.6) * 0.45f);
         attachOverlay(initBlur, initDim, null);
         if (!attached) return;
+        startTrackingOnAttachedOverlay(initialProgress);
+        Log.d(TAG, "Veil attached for OPEN (initialProgress=" + initialProgress + ")");
+    }
 
+    /** Reuse the dormant dark overlay that was left attached while the display was off. */
+    private void beginTrackingFromDormant(float initialProgress) {
+        if (attached && state == State.DORMANT && rootContainer != null) {
+            rootContainer.setBackgroundColor(Color.TRANSPARENT);
+            startTrackingOnAttachedOverlay(initialProgress);
+            Log.d(TAG, "Dormant veil reused for OPEN (initialProgress=" + initialProgress + ")");
+            return;
+        }
+        beginTracking(initialProgress);
+    }
+
+    private void startTrackingOnAttachedOverlay(float initialProgress) {
         long now = SystemClock.uptimeMillis();
         state = State.TRACKING;
         targetProgress = initialProgress;
@@ -261,23 +392,329 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         receivedSampleSinceWake = false;
         hasSeenMotion = false;
         closingSession = false;
+        previewPowerClose = false;
         lastFrameNanos = 0L;
 
         applyVisuals(initialProgress, true);
         Choreographer.getInstance().postFrameCallback(this);
-        Log.d(TAG, "Veil attached for OPEN (initialProgress=" + initialProgress + ")");
+    }
+
+    /** Attach the fully-dark dormant overlay that covers the first lit frame on wake. */
+    private void enterDormant() {
+        Choreographer.getInstance().removeFrameCallback(this);
+        if (state == State.POWER_CLOSED) {
+            stashPowerCloseBitmapForWake();
+        }
+        capturingForPowerClose = false;
+        previewPowerClose = false;
+        if (attached) {
+            dismissImmediately();
+        }
+        attachOverlay(1, 0.005f, null);
+        if (!attached) {
+            state = State.IDLE;
+            return;
+        }
+        if (rootContainer != null) {
+            rootContainer.setBackgroundColor(Color.BLACK);
+        }
+        state = State.DORMANT;
+        targetProgress = 0f;
+        displayProgress = 0f;
+        lastFrameNanos = 0L;
+        applyVisuals(0f, true);
+        Log.d(TAG, "Veil dormant (attached while screen off)");
+    }
+
+    private void startPowerClosing() {
+        if (state == State.POWER_CLOSING || state == State.POWER_CLOSED) return;
+        powerOpenGeneration++;
+        powerOpenWaitingForScreenshot = false;
+        powerOpenWaitingForDisplay = false;
+        mainHandler.removeCallbacks(powerOpenDisplayCheck);
+        mainHandler.removeCallbacks(powerOpenScreenshotTimeout);
+        previewPendingReopen = false;
+        recycleWakeScene();
+        // Already rendering a 3D screenshot (e.g. hinge-close in progress): reuse it directly.
+        if (attached && capturedBitmap != null && depthSceneView != null
+                && (state == State.TRACKING || state == State.FINISHING)) {
+            beginPowerCloseFromAttached();
+            return;
+        }
+        float start = (state == State.IDLE || state == State.DORMANT) ? 1f : clamp01(displayProgress);
+        Choreographer.getInstance().removeFrameCallback(this);
+        if (screenshotProvider != null) {
+            state = State.CAPTURING_FOR_CLOSE;
+            capturingForPowerClose = true;
+            powerCloseStartProgress = start;
+            screenshotProvider.capture(bmp -> mainHandler.post(() -> {
+                if (state != State.CAPTURING_FOR_CLOSE || !capturingForPowerClose) {
+                    if (bmp != null) bmp.recycle();
+                    return;
+                }
+                capturingForPowerClose = false;
+                startPowerClosingWithBitmap(bmp, powerCloseStartProgress, false);
+            }));
+        } else {
+            startPowerClosingWithBitmap(null, start, false);
+        }
+    }
+
+    private void beginPowerCloseFromAttached() {
+        if (!attached) {
+            if (powerListener != null) powerListener.onPowerCloseFailed();
+            return;
+        }
+        Choreographer.getInstance().removeFrameCallback(this);
+        state = State.POWER_CLOSING;
+        previewPowerClose = false;
+        powerCloseStartProgress = clamp01(displayProgress);
+        displayProgress = powerCloseStartProgress;
+        startTimeMs = SystemClock.uptimeMillis();
+        lastFrameNanos = 0L;
+        applyVisuals(displayProgress, true);
+        Choreographer.getInstance().postFrameCallback(this);
+    }
+
+    private void startPowerClosingWithBitmap(Bitmap bmp, float startProgress, boolean preview) {
+        dismissImmediately();
+        attachOverlay(1, 0.005f, bmp);
+        if (!attached) {
+            if (bmp != null) bmp.recycle();
+            state = State.IDLE;
+            if (!preview && powerListener != null) {
+                powerListener.onPowerCloseFailed();
+            }
+            return;
+        }
+        state = State.POWER_CLOSING;
+        previewPowerClose = preview;
+        capturingForPowerClose = false;
+        powerCloseStartProgress = clamp01(startProgress);
+        displayProgress = powerCloseStartProgress;
+        startTimeMs = SystemClock.uptimeMillis();
+        lastFrameNanos = 0L;
+        applyVisuals(displayProgress, true);
+        Choreographer.getInstance().postFrameCallback(this);
+        Log.d(TAG, "Veil attached for POWER CLOSE (startProgress=" + powerCloseStartProgress
+                + ", 3dBitmap=" + (bmp != null) + ")");
+    }
+
+    /** Scripted opening reveal used for power-button wake (and aborting a failed power close). */
+    private void startPowerOpening(float startProgress, boolean waitForDisplay) {
+        if (!prefs.isEnabled()) return;
+        Choreographer.getInstance().removeFrameCallback(this);
+        mainHandler.removeCallbacks(powerOpenDisplayCheck);
+        mainHandler.removeCallbacks(powerOpenScreenshotTimeout);
+        if (!waitForDisplay) {
+            recycleWakeScene();
+        }
+        boolean reuse = attached && (state == State.DORMANT || state == State.POWER_CLOSED
+                || state == State.POWER_CLOSING || wakeFrameView != null || depthSceneView != null);
+        if (!reuse) {
+            dismissImmediately();
+            attachOverlay(1, 0.005f, null);
+        }
+        if (!attached) return;
+        powerOpenGeneration++;
+        state = State.POWER_OPENING;
+        previewPowerClose = false;
+        capturingForPowerClose = false;
+        powerOpenStartProgress = clamp01(startProgress);
+        displayProgress = powerOpenStartProgress;
+        powerOpenWaitingForDisplay = waitForDisplay;
+        powerOpenWaitingForScreenshot = false;
+        powerOpenCaptureRequested = false;
+        powerOpenSawDisplayOn = false;
+        powerOpenDisplayOnMs = 0L;
+        powerOpenWaitStartMs = SystemClock.uptimeMillis();
+        startTimeMs = powerOpenWaitStartMs;
+        lastFrameNanos = 0L;
+        applyVisuals(displayProgress, true);
+        Log.d(TAG, "Veil attached for POWER OPEN (startProgress=" + powerOpenStartProgress
+                + ", waitForDisplay=" + waitForDisplay
+                + ", displayState=" + displayStateString() + ")");
+        if (waitForDisplay) {
+            checkPowerOpenDisplay();
+        } else {
+            beginPowerOpeningFrames();
+        }
+    }
+
+    private void checkPowerOpenDisplay() {
+        if (!powerOpenWaitingForDisplay || state != State.POWER_OPENING || !attached) return;
+        long now = SystemClock.uptimeMillis();
+        boolean displayOn = isDefaultDisplayOn();
+        if (displayOn && !powerOpenSawDisplayOn) {
+            powerOpenSawDisplayOn = true;
+            powerOpenDisplayOnMs = now;
+            Log.d(TAG, "POWER OPEN display is ON after " + (now - powerOpenWaitStartMs) + "ms");
+        }
+        long waited = now - powerOpenWaitStartMs;
+        long settled = powerOpenSawDisplayOn ? now - powerOpenDisplayOnMs : 0L;
+        boolean ready = powerOpenSawDisplayOn && settled >= POWER_OPEN_DISPLAY_SETTLE_MS;
+        boolean timedOut = waited >= POWER_OPEN_DISPLAY_TIMEOUT_MS;
+        if (!ready && !timedOut) {
+            mainHandler.postDelayed(powerOpenDisplayCheck, 16L);
+            return;
+        }
+        if ((ready || timedOut) && depthSceneView == null) {
+            // Preferred: unfold the exact frame that was folded away at power-off. It is available
+            // instantly, so no black hold beyond the normal display-on settle.
+            Bitmap cached = wakeSceneBitmap;
+            if (cached != null && !cached.isRecycled() && !isKeyguardLocked()) {
+                wakeSceneBitmap = null;
+                Log.d(TAG, "POWER OPEN using cached power-off frame for 3D unfold (waited="
+                        + waited + "ms, displayOn=" + powerOpenSawDisplayOn + ")");
+                attachPowerOpenScene(cached,
+                        "POWER OPEN 3D unfold starting (cached, waited=" + waited + "ms)");
+                return;
+            }
+            if (cached != null) {
+                recycleWakeScene();
+            }
+            if (ready && screenshotProvider != null && !powerOpenCaptureRequested) {
+                // No matching cache (wake after timeout/hall sleep, or lockscreen now shown):
+                // grab the freshly woken screen, then unfold it in 3D.
+                powerOpenCaptureRequested = true;
+                powerOpenWaitingForScreenshot = true;
+                final int gen = powerOpenGeneration;
+                Log.d(TAG, "POWER OPEN requesting wake screenshot (waited=" + waited + "ms)");
+                try {
+                    screenshotProvider.capture(bmp -> mainHandler.post(
+                            () -> onPowerOpenScreenshot(bmp, gen)));
+                    mainHandler.postDelayed(powerOpenScreenshotTimeout, 700L);
+                    return;
+                } catch (Throwable t) {
+                    Log.w(TAG, "Wake screenshot threw; using non-3D reveal", t);
+                    powerOpenWaitingForScreenshot = false;
+                }
+            }
+        }
+        beginPowerOpeningFrames();
+    }
+
+    private void onPowerOpenScreenshot(Bitmap bmp, int gen) {
+        if (gen != powerOpenGeneration || state != State.POWER_OPENING) {
+            if (bmp != null) bmp.recycle();
+            return;
+        }
+        mainHandler.removeCallbacks(powerOpenScreenshotTimeout);
+        powerOpenWaitingForScreenshot = false;
+        if (bmp == null || depthSceneView != null) {
+            if (bmp != null) bmp.recycle();
+            Log.d(TAG, "POWER OPEN wake screenshot unavailable; using non-3D reveal");
+            beginPowerOpeningFrames();
+            return;
+        }
+        attachPowerOpenScene(bmp, "POWER OPEN 3D unfold starting (fresh screenshot)");
+    }
+
+    private void attachPowerOpenScene(Bitmap bmp, String logReason) {
+        // Swap the dormant dark overlay for the 3D scene at progress 0 (fully dark/folded).
+        dismissImmediately();
+        attachOverlay(1, 0.005f, bmp);
+        if (!attached) {
+            if (bmp != null) bmp.recycle();
+            return;
+        }
+        state = State.POWER_OPENING;
+        previewPowerClose = false;
+        capturingForPowerClose = false;
+        powerOpenStartProgress = 0f;
+        displayProgress = 0f;
+        powerOpenWaitingForDisplay = false;
+        powerOpenWaitingForScreenshot = false;
+        powerOpenSawDisplayOn = true;
+        powerOpenWaitStartMs = SystemClock.uptimeMillis();
+        applyVisuals(0f, true);
+        Log.d(TAG, logReason);
+        beginPowerOpeningFrames();
+    }
+
+    private void stashPowerCloseBitmapForWake() {
+        if (capturedBitmap == null || capturedBitmap.isRecycled()) return;
+        if (wakeSceneBitmap != null && wakeSceneBitmap != capturedBitmap) {
+            if (!wakeSceneBitmap.isRecycled()) wakeSceneBitmap.recycle();
+        }
+        wakeSceneBitmap = capturedBitmap;
+        capturedBitmap = null; // ownership transferred; dismissImmediately must not recycle it
+    }
+
+    private void recycleWakeScene() {
+        Bitmap b = wakeSceneBitmap;
+        wakeSceneBitmap = null;
+        if (b != null && !b.isRecycled()) {
+            b.recycle();
+        }
+    }
+
+    private boolean isKeyguardLocked() {
+        try {
+            return keyguardManager != null && keyguardManager.isKeyguardLocked();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void onPowerOpenScreenshotTimeout() {
+        if (!powerOpenWaitingForScreenshot || state != State.POWER_OPENING) return;
+        powerOpenWaitingForScreenshot = false;
+        Log.w(TAG, "POWER OPEN wake screenshot timed out; using non-3D reveal");
+        beginPowerOpeningFrames();
+    }
+
+    private void beginPowerOpeningFrames() {
+        if (!attached || state != State.POWER_OPENING) return;
+        mainHandler.removeCallbacks(powerOpenDisplayCheck);
+        mainHandler.removeCallbacks(powerOpenScreenshotTimeout);
+        powerOpenWaitingForDisplay = false;
+        powerOpenWaitingForScreenshot = false;
+        if (wakeFrameView != null && rootContainer != null) {
+            rootContainer.setBackgroundColor(Color.TRANSPARENT);
+        }
+        long waited = SystemClock.uptimeMillis() - powerOpenWaitStartMs;
+        lastFrameNanos = 0L;
+        startTimeMs = SystemClock.uptimeMillis();
+        applyVisuals(displayProgress, true);
+        Choreographer.getInstance().postFrameCallback(this);
+        Log.d(TAG, "POWER OPEN reveal starting (3d=" + (depthSceneView != null)
+                + ", waited=" + waited + "ms, displayState=" + displayStateString() + ")");
+    }
+
+    private boolean isDefaultDisplayOn() {
+        if (displayManager == null) return true;
+        Display display = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+        return display != null && display.getState() == Display.STATE_ON;
+    }
+
+    private String displayStateString() {
+        if (displayManager == null) return "unknown";
+        Display display = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+        if (display == null) return "null";
+        switch (display.getState()) {
+            case Display.STATE_OFF: return "OFF";
+            case Display.STATE_ON: return "ON";
+            case Display.STATE_DOZE: return "DOZE";
+            case Display.STATE_DOZE_SUSPEND: return "DOZE_SUSPEND";
+            case Display.STATE_ON_SUSPEND: return "ON_SUSPEND";
+            case Display.STATE_VR: return "VR";
+            case Display.STATE_UNKNOWN: return "UNKNOWN";
+            default: return "state" + display.getState();
+        }
     }
 
     private void beginClosing(float currentAngle, long nowMs) {
         dismissImmediately();
         if (screenshotProvider != null) {
             state = State.CAPTURING_FOR_CLOSE;
+            capturingForPowerClose = false;
             firstWakeAngle = currentAngle;
             lastMotionAngle = currentAngle;
             lastMotionTimeMs = nowMs;
             targetProgress = angleToProgress(currentAngle);
             screenshotProvider.capture(bmp -> mainHandler.post(() -> {
-                if (state != State.CAPTURING_FOR_CLOSE) {
+                if (state != State.CAPTURING_FOR_CLOSE || capturingForPowerClose) {
                     if (bmp != null) bmp.recycle();
                     return;
                 }
@@ -350,6 +787,49 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 startFinishing(nowMs);
             }
             Choreographer.getInstance().postFrameCallback(this);
+        } else if (state == State.POWER_CLOSING) {
+            float t = clamp01((nowMs - startTimeMs) / (float) POWER_CLOSE_DURATION_MS);
+            float eased = t * t * (3f - 2f * t);
+            displayProgress = powerCloseStartProgress * (1f - eased);
+            applyVisuals(displayProgress, false);
+            if (t >= 1f) {
+                displayProgress = 0f;
+                applyVisuals(0f, false);
+                if (previewPowerClose) {
+                    previewPowerClose = false;
+                    // Run the preview through the real dormant handoff so the cached-frame
+                    // wake/unfold path is what gets tested.
+                    previewPendingReopen = true;
+                    state = State.POWER_CLOSED;
+                    enterDormant();
+                    mainHandler.postDelayed(() -> {
+                        if (previewPendingReopen && state == State.DORMANT && prefs.isEnabled()) {
+                            previewPendingReopen = false;
+                            startPowerOpening(0f, true);
+                        }
+                    }, 350L);
+                } else {
+                    state = State.POWER_CLOSED;
+                    if (powerListener != null) {
+                        powerListener.onPowerCloseComplete();
+                    }
+                }
+            } else {
+                Choreographer.getInstance().postFrameCallback(this);
+            }
+        } else if (state == State.POWER_OPENING) {
+            float t = clamp01((nowMs - startTimeMs) / (float) POWER_OPEN_DURATION_MS);
+            float eased = t * t * (3f - 2f * t);
+            displayProgress = powerOpenStartProgress + (1f - powerOpenStartProgress) * eased;
+            applyVisuals(displayProgress, false);
+            if (t >= 1f) {
+                idleAnchorAngle = latestAngleDeg;
+                idleAnchorTimeMs = nowMs;
+                Log.d(TAG, "POWER OPEN reveal complete (displayState=" + displayStateString() + ")");
+                dismissImmediately();
+            } else {
+                Choreographer.getInstance().postFrameCallback(this);
+            }
         } else if (state == State.DEMO) {
             float demoT = clamp01((nowMs - startTimeMs) / 1500f);
             float eased = demoT * demoT * (3f - 2f * demoT);
@@ -392,9 +872,16 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             // Boost opening Kawase blur slightly (1.35x, inv^1.75) to match DepthSceneView's RenderEffect softness on close.
             int openBlurPx = Math.round(prefs.getMaxBlurPx() * 1.35f * (float) Math.pow(inv, 1.75));
             float baseDim = (float) Math.pow(inv, 2.5) * 0.48f;
-            if (state == State.TRACKING) {
+            boolean liveVeil = state == State.TRACKING
+                    || state == State.POWER_CLOSING
+                    || state == State.POWER_OPENING;
+            if (liveVeil) {
                 openBlurPx = Math.max(1, openBlurPx);
                 baseDim = Math.max(0.005f, baseDim);
+            } else if (state == State.DORMANT) {
+                // Fully opaque cover while the display is off so the first lit frame is black.
+                openBlurPx = 1;
+                baseDim = 1f;
             }
             if (wakeFrameView != null) {
                 wakeFrameView.setDepthAndBlur(inv, blurPx);
@@ -484,7 +971,15 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
 
     private void dismissImmediately() {
         Choreographer.getInstance().removeFrameCallback(this);
+        powerOpenGeneration++;
+        mainHandler.removeCallbacks(powerOpenDisplayCheck);
+        mainHandler.removeCallbacks(powerOpenScreenshotTimeout);
         state = State.IDLE;
+        capturingForPowerClose = false;
+        previewPowerClose = false;
+        powerOpenWaitingForDisplay = false;
+        powerOpenWaitingForScreenshot = false;
+        powerOpenCaptureRequested = false;
         lastAppliedBlurPx = -1;
         lastAppliedDim = -1f;
         if (attached && rootContainer != null && windowManager != null) {

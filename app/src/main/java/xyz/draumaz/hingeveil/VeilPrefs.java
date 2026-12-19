@@ -9,6 +9,7 @@ public final class VeilPrefs {
     private static final String KEY_MAX_BLUR_PX = "max_blur_px_v2";
     private static final String KEY_STOP_TIMEOUT_MS = "stop_timeout_ms";
     private static final String KEY_FINISH_FADE_MS = "finish_fade_ms";
+    private static final String KEY_POWER_KEY_ENABLED = "power_key_enabled";
 
     public static final int DEFAULT_MAX_BLUR_PX = 300;
     public static final int DEFAULT_STOP_TIMEOUT_MS = 600;
@@ -43,6 +44,14 @@ public final class VeilPrefs {
 
     public void setStopTimeoutMs(int ms) {
         prefs.edit().putInt(KEY_STOP_TIMEOUT_MS, Math.max(120, Math.min(1200, ms))).apply();
+    }
+
+    public boolean isPowerKeyEnabled() {
+        return prefs.getBoolean(KEY_POWER_KEY_ENABLED, true);
+    }
+
+    public void setPowerKeyEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_POWER_KEY_ENABLED, enabled).apply();
     }
 
     public int getFinishFadeMs() {

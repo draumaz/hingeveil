@@ -31,6 +31,13 @@ Port `VeilOverlayController.java` (including `DepthSceneView`, `WakeFrameView`, 
   - `DepthSceneView` over pure `Color.BLACK` void: captures live display, splits along hinge, applies `android.graphics.Camera` (`setLocation(0, 0, -14f)`, `zDepth = inv^1.25 * 460f`, `±24°` symmetric `rotateY`/`rotateX` pivoted at center hinge) + GPU `RenderEffect.createBlurEffect(blurPx * 0.42f)`.
   - `HingeVeilView` dark gradient + crease shadow layered on top.
 
+### Standalone Power-Button Takeover (reference for porting)
+
+The standalone app now also takes over power-button screen off/on:
+- **Off**: `PowerKeyBridge` launches the bundled arm64 `hvkeyd` (root or Shizuku `KeyDaemonService`) which `EVIOCGRAB`s the `KEY_POWER` node only while interactive, plays the 3D `DepthSceneView` fold-to-black (`POWER_CLOSING`, 420 ms), then injects `KEYCODE_SLEEP`. Because `ColorFade` (`layer 0x40000001`, 400 ms) sits above app overlays, the veil must be fully opaque black before sleep is injected.
+- **On**: on `ACTION_SCREEN_OFF` the overlay is kept attached as a fully-dark `DORMANT` layer and the power-off 3D screenshot is cached so the first lit frame is covered; on `ACTION_SCREEN_ON` the reveal waits for display ON + settle and plays the reverse 3D unfold (`DepthSceneView`) of the cached frame (fresh wake screenshot if locked/no cache, non-3D fallback), while hinge-closed wakes keep angle `TRACKING`. The helper is ungrabbed while screen off so the physical key wakes stock.
+- **ROM port**: replace the evdev daemon with a `PhoneWindowManager`/`PowerManagerService` hook before `sleepDefaultDisplayFromPowerButton` (play `POWER_CLOSING`, then `goToSleep`) and pre-attach/keep the dormant veil before waking; keep the same controller states/durations. Preserve long-press power menu, Power+VolumeDown screenshot, and multi-press behaviors.
+
 ## 3. Companion ROM Changes
 
 1. **Block screen rotation while hinge is in motion** (`aosp/packages/thain/rro_overlays/DuoDisplayFeaturesOverlay/res/values/config.xml`):

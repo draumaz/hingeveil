@@ -316,7 +316,7 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         float angle = event.values[0];
         lastKnownAngle = angle;
         if (overlayController != null) {
-            overlayController.onHingeAngle(angle);
+            overlayController.onHingeAngle(angle, event.timestamp / 1_000_000L);
         }
     }
 

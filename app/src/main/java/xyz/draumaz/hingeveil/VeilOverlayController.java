@@ -68,6 +68,16 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private static final long NO_MOTION_FALLBACK_MS = 2200L;
     private static final long IDLE_WINDOW_RESET_MS = 500L;
     private static final float SMOOTHING_RATE = 8.5f;
+    // Duo's hinge sensor HAL only emits on-change samples roughly every 384 ms while the hinge
+    // moves. Extrapolate the angle between samples at Choreographer rate so the veil glides
+    // instead of stepping; the prediction eases back if the expected next sample does not arrive.
+    private static final float HINGE_DEFAULT_INTERVAL_MS = 384f;
+    private static final float HINGE_VELOCITY_BLEND = 0.65f;
+    private static final float HINGE_INTERVAL_BLEND = 0.5f;
+    private static final float HINGE_PREDICT_HOLD_FACTOR = 1.15f;
+    private static final float HINGE_PREDICT_FADE_MS = 220f;
+    private static final float HINGE_PREDICT_MAX_LEAD_DEG = 14f;
+    private static final float HINGE_MIN_VELOCITY_DEG_PER_MS = 0.0005f;
 
     private enum State {
         IDLE,
@@ -96,6 +106,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private float powerOpenStartProgress = 0f;
     private boolean previewPowerClose = false;
     private boolean previewPendingReopen = false;
+    private String frameStatLabel = "";
+    private long frameStatLastNs = 0L;
+    private long frameStatSumNs = 0L;
+    private long frameStatMaxNs = 0L;
+    private int frameStatCount = 0;
     private boolean powerOpenWaitingForDisplay = false;
     private boolean powerOpenWaitingForScreenshot = false;
     private boolean powerOpenCaptureRequested = false;
@@ -130,6 +145,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private boolean hasSeenMotion = false;
     private boolean closingSession = false;
     private float latestAngleDeg = -1f;
+    private float hingeSampleAngle = -1f;
+    private long hingeSampleTimeMs = 0L;
+    private float hingeVelocityDegPerMs = 0f;
+    private float hingeSampleIntervalMs = HINGE_DEFAULT_INTERVAL_MS;
+    private float hingePredictedAngle = -1f;
 
     // Tracks downward closing motion while IDLE so folding 145° -> 0° engages the reverse 3D veil.
     private float idleAnchorAngle = -1f;
@@ -251,10 +271,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         });
     }
 
-    public void onHingeAngle(float angleDeg) {
+    public void onHingeAngle(float angleDeg, long sampleTimeMs) {
         mainHandler.post(() -> {
             latestAngleDeg = angleDeg;
             long now = SystemClock.uptimeMillis();
+            updateHingeSample(angleDeg, sampleTimeMs > 0L ? sampleTimeMs : SystemClock.elapsedRealtime());
             if (state == State.IDLE) {
                 handleIdleAngleForClose(angleDeg, now);
                 return;
@@ -298,6 +319,78 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 startFinishing(now);
             }
         });
+    }
+
+    /** Track sparse hinge samples (Duo HAL ~2.6 Hz) and estimate angular velocity. */
+    private void updateHingeSample(float angleDeg, long sampleTimeMs) {
+        if (hingeSampleAngle >= 0f && sampleTimeMs > hingeSampleTimeMs) {
+            long dtMs = sampleTimeMs - hingeSampleTimeMs;
+            float instVel = (angleDeg - hingeSampleAngle) / (float) dtMs;
+            if (instVel > 1.5f) instVel = 1.5f;
+            if (instVel < -1.5f) instVel = -1.5f;
+            if (dtMs > 1000L || Math.abs(instVel) < HINGE_MIN_VELOCITY_DEG_PER_MS) {
+                // Stale gap or motion stopped: trust the new (zero/quiet) sample.
+                hingeVelocityDegPerMs = instVel;
+            } else {
+                boolean reversed = hingeVelocityDegPerMs != 0f
+                        && ((instVel > 0f) != (hingeVelocityDegPerMs > 0f));
+                if (reversed || hingeVelocityDegPerMs == 0f) {
+                    hingeVelocityDegPerMs = instVel;
+                } else {
+                    hingeVelocityDegPerMs = HINGE_VELOCITY_BLEND * instVel
+                            + (1f - HINGE_VELOCITY_BLEND) * hingeVelocityDegPerMs;
+                }
+                if (dtMs >= 40L && dtMs <= 1200L) {
+                    hingeSampleIntervalMs = HINGE_INTERVAL_BLEND * dtMs
+                            + (1f - HINGE_INTERVAL_BLEND) * hingeSampleIntervalMs;
+                }
+            }
+            if (state == State.TRACKING) {
+                Log.d(TAG, String.format(java.util.Locale.US,
+                        "Hinge sample %.2f° dt=%dms vel=%.3f°/ms predErr=%.2f°",
+                        angleDeg, dtMs, hingeVelocityDegPerMs,
+                        hingePredictedAngle >= 0f ? angleDeg - hingePredictedAngle : 0f));
+            }
+        } else {
+            hingeVelocityDegPerMs = 0f;
+        }
+        hingeSampleAngle = angleDeg;
+        hingeSampleTimeMs = sampleTimeMs;
+        hingePredictedAngle = -1f;
+    }
+
+    private void resetHingePrediction() {
+        hingeSampleAngle = -1f;
+        hingeSampleTimeMs = 0L;
+        hingeVelocityDegPerMs = 0f;
+        hingeSampleIntervalMs = HINGE_DEFAULT_INTERVAL_MS;
+        hingePredictedAngle = -1f;
+    }
+
+    /**
+     * Advance targetProgress between sparse hinge samples by extrapolating the angle with the
+     * smoothed angular velocity. After the expected sample interval (plus a short grace window)
+     * the extrapolation eases back to the last real sample so stopping does not overshoot.
+     */
+    private void applyHingePrediction(long nowElapsedMs) {
+        if (state != State.TRACKING || hingeSampleAngle < 0f || hingeSampleTimeMs <= 0L) return;
+        float velocity = hingeVelocityDegPerMs;
+        if (Math.abs(velocity) < HINGE_MIN_VELOCITY_DEG_PER_MS) return;
+        long gap = nowElapsedMs - hingeSampleTimeMs;
+        if (gap <= 0L || gap > 2500L) return;
+        float capMs = hingeSampleIntervalMs * HINGE_PREDICT_HOLD_FACTOR;
+        float leadMs = Math.min((float) gap, capMs);
+        if (gap > capMs) {
+            float fade = 1f - clamp01((gap - capMs) / HINGE_PREDICT_FADE_MS);
+            leadMs *= fade;
+        }
+        float leadDeg = velocity * leadMs;
+        if (leadDeg > HINGE_PREDICT_MAX_LEAD_DEG) leadDeg = HINGE_PREDICT_MAX_LEAD_DEG;
+        if (leadDeg < -HINGE_PREDICT_MAX_LEAD_DEG) leadDeg = -HINGE_PREDICT_MAX_LEAD_DEG;
+        float predictedAngle = hingeSampleAngle + leadDeg;
+        predictedAngle = Math.max(0f, Math.min(360f, predictedAngle));
+        hingePredictedAngle = predictedAngle;
+        targetProgress = angleToProgress(predictedAngle);
     }
 
     private void handleIdleAngleForClose(float angleDeg, long nowMs) {
@@ -407,6 +500,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
         capturingForPowerClose = false;
         previewPowerClose = false;
+        resetHingePrediction();
         if (attached) {
             dismissImmediately();
         }
@@ -764,12 +858,14 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         if (!attached || state == State.IDLE) {
             return;
         }
+        trackFrameStat(frameTimeNanos);
         long nowMs = SystemClock.uptimeMillis();
         float dtSec = lastFrameNanos == 0L ? (1f / 60f) : (frameTimeNanos - lastFrameNanos) / 1_000_000_000f;
         dtSec = Math.max(0.001f, Math.min(0.1f, dtSec));
         lastFrameNanos = frameTimeNanos;
 
         if (state == State.TRACKING) {
+            applyHingePrediction(SystemClock.elapsedRealtime());
             float factor = 1f - (float) Math.exp(-dtSec * SMOOTHING_RATE);
             displayProgress += (targetProgress - displayProgress) * factor;
             applyVisuals(displayProgress, false);
@@ -969,8 +1065,42 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
     }
 
+    private void trackFrameStat(long frameTimeNanos) {
+        String label = state.name();
+        if (!label.equals(frameStatLabel) || frameStatLastNs == 0L) {
+            flushFrameStat();
+            frameStatLabel = label;
+            frameStatLastNs = frameTimeNanos;
+            frameStatSumNs = 0L;
+            frameStatMaxNs = 0L;
+            frameStatCount = 0;
+            return;
+        }
+        long dt = frameTimeNanos - frameStatLastNs;
+        frameStatLastNs = frameTimeNanos;
+        if (dt <= 0L || dt > 1_000_000_000L) return;
+        frameStatSumNs += dt;
+        frameStatMaxNs = Math.max(frameStatMaxNs, dt);
+        frameStatCount++;
+    }
+
+    private void flushFrameStat() {
+        if (frameStatCount > 0) {
+            Log.d(TAG, "FrameStats " + frameStatLabel
+                    + " frames=" + frameStatCount
+                    + " avgMs=" + (frameStatSumNs / (double) frameStatCount / 1_000_000.0)
+                    + " maxMs=" + (frameStatMaxNs / 1_000_000.0));
+        }
+        frameStatLabel = "";
+        frameStatLastNs = 0L;
+        frameStatSumNs = 0L;
+        frameStatMaxNs = 0L;
+        frameStatCount = 0;
+    }
+
     private void dismissImmediately() {
         Choreographer.getInstance().removeFrameCallback(this);
+        flushFrameStat();
         powerOpenGeneration++;
         mainHandler.removeCallbacks(powerOpenDisplayCheck);
         mainHandler.removeCallbacks(powerOpenScreenshotTimeout);

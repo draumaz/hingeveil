@@ -128,7 +128,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("0° ↔ 165° black-to-glassy Gaussian veil (open & close)");
+        subtitle.setText("0° ↔ 170° black-to-glassy Gaussian veil (open & close)");
         subtitle.setTextColor(0xFF9AA4B2);
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         subtitle.setPadding(0, dp(4), 0, dp(18));
@@ -248,7 +248,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
         rootBtn.setOnClickListener(v -> runRootSetup());
         root.addView(rootBtn, buttonParams());
 
-        Button testBtn = makeButton("Test Veil Animation (0° → 165°)", 0xFF2B8A6E);
+        Button testBtn = makeButton("Test Veil Animation (0° → 170°)", 0xFF2B8A6E);
         testBtn.setOnClickListener(v -> triggerDemo());
         root.addView(testBtn, buttonParams());
 

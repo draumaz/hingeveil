@@ -20,7 +20,7 @@ Port `VeilOverlayController.java` (including `DepthSceneView`, `WakeFrameView`, 
 
 ### Tuned constants (hardware-verified on Duo 1)
 - **Angle range**: `START_ANGLE_DEG = 5f`, `END_ANGLE_DEG = 180f`, `COMPLETE_ANGLE_DEG = 177f`, `SKIP_IF_ALREADY_OPEN_DEG = 175f`.
-- **Closing trigger**: `CLOSE_TRIGGER_ANGLE_DEG = 180f`, `CLOSE_ARM_DROP_DEG = 4f`, `IDLE_WINDOW_RESET_MS = 500L`, `NEAR_CLOSED_HOLD_DEG = 12f` (ignores `> 225°` folded-back single-screen range; curl animation handles 180°–360°). While IDLE, a 16 ms predictive extrapolator starts the close as the in-flight fold crosses 180° between sparse hinge samples (instead of waiting for a raw sample near 145°).
+- **Closing trigger**: `CLOSE_TRIGGER_ANGLE_DEG = 180f`, `CLOSE_HYSTERESIS_DEG = 4f` (effective 176°), `CLOSE_HYSTERESIS_CONFIRM_MS = 60L`, `CLOSE_ARM_DROP_DEG = 4f`, `IDLE_WINDOW_RESET_MS = 500L`, `NEAR_CLOSED_HOLD_DEG = 12f` (ignores `> 225°` folded-back single-screen range; curl animation handles 180°–360°). While IDLE, a 16 ms predictive extrapolator samples the in-flight fold and starts the close only after the angle stays ≤176° with anchor drop ≥4° for 60 ms, filtering flat-rest jitter around 180°.
 - **Motion & smoothing**: `MOTION_THRESHOLD_DEG = 0.5f`, `MOTION_ARM_DELTA_DEG = 4f`, `DEFAULT_STOP_TIMEOUT_MS = 600`, `DEFAULT_FINISH_FADE_MS = 260`, `NO_MOTION_FALLBACK_MS = 2200L`, `SMOOTHING_RATE = 8.5f`, dim update epsilon `0.001f`.
 - **Sensor**: `sensorManager.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)` at `SensorManager.SENSOR_DELAY_FASTEST` **only while interactive**; unregister on `ACTION_SCREEN_OFF` / `MSG_TURN_OFF_SENSORS` for zero idle drain.
 - **Opening visual layers (`5° → 180°`)**:

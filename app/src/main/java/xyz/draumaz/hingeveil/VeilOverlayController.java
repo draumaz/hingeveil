@@ -64,6 +64,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private static final float COMPLETE_ANGLE_DEG = 177f;
     private static final float SKIP_IF_ALREADY_OPEN_DEG = 175f;
     private static final float CLOSE_TRIGGER_ANGLE_DEG = 180f;
+    // Flat-rest jitter around 180° must not fire the close: require crossing below
+    // 180° - 4° and staying past it for 60 ms (continuous samples or prediction).
+    private static final float CLOSE_HYSTERESIS_DEG = 4f;
+    private static final long CLOSE_HYSTERESIS_CONFIRM_MS = 60L;
     private static final float CLOSE_ARM_DROP_DEG = 4f;
     private static final float NEAR_CLOSED_HOLD_DEG = 12f;
     private static final float MOTION_THRESHOLD_DEG = 0.5f;
@@ -164,6 +168,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private final Runnable uncurlCaptureTimeout = this::onUncurlCaptureTimeout;
     private final Runnable idleClosePredictor = this::runIdleClosePredictor;
     private boolean idleClosePredictorScheduled = false;
+    private long closeHysteresisSinceElapsedMs = 0L;
 
     private FrameLayout rootContainer;
     private DepthSceneView depthSceneView;
@@ -563,6 +568,9 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     private void startFoldBackCurl() {
+        mainHandler.removeCallbacks(idleClosePredictor);
+        idleClosePredictorScheduled = false;
+        closeHysteresisSinceElapsedMs = 0L;
         mainHandler.removeCallbacks(foldCurlCaptureTimeout);
         hideCurtain();
         removeMainOverlay();
@@ -769,18 +777,24 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         Log.d(TAG, "UNCURL complete");
     }
 
+    private float closeTriggerEffectiveDeg() {
+        return CLOSE_TRIGGER_ANGLE_DEG - CLOSE_HYSTERESIS_DEG;
+    }
+
     /**
-     * The hinge HAL samples sparsely (~150-250 ms) while folding quickly, so a hard 180°
-     * threshold on raw samples can first be seen at 145°. Extrapolate the in-flight fold at
-     * 16 ms intervals while IDLE and fire the close animation right as it crosses 180°.
+     * The hinge HAL samples sparsely (~100-250 ms) while folding quickly, so a hard 180°
+     * threshold on raw samples can first be seen far lower. Extrapolate the in-flight fold at
+     * 16 ms intervals while IDLE so the close is confirmed as it crosses the hysteresis
+     * threshold just below 180°.
      */
     private void scheduleIdleClosePrediction() {
-        if (!prefs.isEnabled() || !isInteractive()) return;
-        if (hingeSampleAngle < 0f || hingeVelocityDegPerMs >= -HINGE_MIN_VELOCITY_DEG_PER_MS) return;
-        if (hingeSampleAngle <= CLOSE_TRIGGER_ANGLE_DEG) return;
-        if (hingeSampleAngle > END_ANGLE_DEG + 45f) return;
-        if (idleAnchorAngle < 0f
-                || (idleAnchorAngle - CLOSE_TRIGGER_ANGLE_DEG) < CLOSE_ARM_DROP_DEG) return;
+        if (state != State.IDLE || !prefs.isEnabled() || !isInteractive()) return;
+        if (hingeSampleAngle < 0f || hingeSampleAngle > END_ANGLE_DEG + 45f) return;
+        if (idleAnchorAngle < 0f) return;
+        boolean velocityDown = hingeVelocityDegPerMs <= -HINGE_MIN_VELOCITY_DEG_PER_MS;
+        boolean confirming = closeHysteresisSinceElapsedMs > 0L;
+        if (!velocityDown && !confirming) return;
+        if (!confirming && (idleAnchorAngle - hingeSampleAngle) < -90f) return;
         if (!idleClosePredictorScheduled) {
             idleClosePredictorScheduled = true;
             mainHandler.postDelayed(idleClosePredictor, 16L);
@@ -789,50 +803,86 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
 
     private void runIdleClosePredictor() {
         idleClosePredictorScheduled = false;
-        if (state != State.IDLE || !prefs.isEnabled() || !isInteractive()) return;
-        if (hingeSampleAngle < 0f
-                || hingeVelocityDegPerMs >= -HINGE_MIN_VELOCITY_DEG_PER_MS) return;
+        if (state != State.IDLE || !prefs.isEnabled() || !isInteractive()) {
+            closeHysteresisSinceElapsedMs = 0L;
+            return;
+        }
+        if (hingeSampleAngle < 0f) return;
         long nowElapsed = SystemClock.elapsedRealtime();
         long gap = nowElapsed - hingeSampleTimeMs;
         long cap = (long) (hingeSampleIntervalMs * HINGE_PREDICT_HOLD_FACTOR);
-        if (gap <= 0L || gap > cap + (long) HINGE_PREDICT_FADE_MS + 40L) return;
-        float predicted = predictHingeAngle(nowElapsed);
-        if (predicted > END_ANGLE_DEG + 45f) return;
-        long nowMs = SystemClock.uptimeMillis();
-        if (predicted <= CLOSE_TRIGGER_ANGLE_DEG) {
-            if (idleAnchorAngle >= 0f
-                    && (nowMs - idleAnchorTimeMs) <= IDLE_WINDOW_RESET_MS
-                    && (idleAnchorAngle - predicted) >= CLOSE_ARM_DROP_DEG) {
-                Log.d(TAG, String.format(java.util.Locale.US,
-                        "Predictive CLOSE trigger at %.1f° (anchor=%.1f°)",
-                        predicted, idleAnchorAngle));
-                beginClosing(predicted, nowMs);
-                return;
-            }
+        boolean velocityDown = hingeVelocityDegPerMs <= -HINGE_MIN_VELOCITY_DEG_PER_MS;
+        boolean withinPredict = velocityDown && gap > 0L
+                && gap <= cap + (long) HINGE_PREDICT_FADE_MS + 40L;
+        if (!withinPredict && closeHysteresisSinceElapsedMs == 0L) return;
+        float angle = withinPredict ? predictHingeAngle(nowElapsed) : hingeSampleAngle;
+        if (angle > END_ANGLE_DEG + 45f) {
+            closeHysteresisSinceElapsedMs = 0L;
+            return;
         }
-        idleClosePredictorScheduled = true;
-        mainHandler.postDelayed(idleClosePredictor, 16L);
+        long nowMs = SystemClock.uptimeMillis();
+        if (evaluateIdleCloseCandidate(angle, nowMs)) return;
+        if (state == State.IDLE
+                && (closeHysteresisSinceElapsedMs > 0L || withinPredict)) {
+            idleClosePredictorScheduled = true;
+            mainHandler.postDelayed(idleClosePredictor, 16L);
+        }
+    }
+
+    /** Returns true once the close animation has been started. */
+    private boolean evaluateIdleCloseCandidate(float angleDeg, long nowMs) {
+        if (!prefs.isEnabled() || !isInteractive()) {
+            closeHysteresisSinceElapsedMs = 0L;
+            return false;
+        }
+        float effective = closeTriggerEffectiveDeg();
+        boolean candidate = angleDeg <= effective
+                && idleAnchorAngle >= 0f
+                && (nowMs - idleAnchorTimeMs) <= IDLE_WINDOW_RESET_MS
+                && (idleAnchorAngle - angleDeg) >= CLOSE_ARM_DROP_DEG;
+        if (!candidate) {
+            closeHysteresisSinceElapsedMs = 0L;
+            return false;
+        }
+        long nowElapsed = SystemClock.elapsedRealtime();
+        if (closeHysteresisSinceElapsedMs == 0L) {
+            closeHysteresisSinceElapsedMs = nowElapsed;
+            Log.d(TAG, String.format(java.util.Locale.US,
+                    "Close candidate %.1f° (anchor=%.1f°, threshold=%.1f°), confirming %dms",
+                    angleDeg, idleAnchorAngle, effective, CLOSE_HYSTERESIS_CONFIRM_MS));
+            return false;
+        }
+        if (nowElapsed - closeHysteresisSinceElapsedMs >= CLOSE_HYSTERESIS_CONFIRM_MS) {
+            closeHysteresisSinceElapsedMs = 0L;
+            Log.d(TAG, String.format(java.util.Locale.US,
+                    "Predictive CLOSE trigger at %.1f° after %dms hysteresis",
+                    angleDeg, CLOSE_HYSTERESIS_CONFIRM_MS));
+            beginClosing(angleDeg, nowMs);
+            return true;
+        }
+        return false;
     }
 
     private void handleIdleAngleForClose(float angleDeg, long nowMs) {
         if (!prefs.isEnabled()) {
             idleAnchorAngle = angleDeg;
             idleAnchorTimeMs = nowMs;
+            closeHysteresisSinceElapsedMs = 0L;
             return;
         }
         if (angleDeg > END_ANGLE_DEG + 45f) {
             idleAnchorAngle = angleDeg;
             idleAnchorTimeMs = nowMs;
+            closeHysteresisSinceElapsedMs = 0L;
             return;
         }
         if (idleAnchorAngle < 0f || angleDeg > idleAnchorAngle || (nowMs - idleAnchorTimeMs) > IDLE_WINDOW_RESET_MS) {
             idleAnchorAngle = angleDeg;
             idleAnchorTimeMs = nowMs;
+            closeHysteresisSinceElapsedMs = 0L;
             return;
         }
-        if (angleDeg <= CLOSE_TRIGGER_ANGLE_DEG && (idleAnchorAngle - angleDeg) >= CLOSE_ARM_DROP_DEG) {
-            beginClosing(angleDeg, nowMs);
-        }
+        evaluateIdleCloseCandidate(angleDeg, nowMs);
     }
 
     /** Preview the folded-back second-panel curl (dual -> single) and reverse uncurl. */
@@ -1291,6 +1341,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private void beginClosing(float currentAngle, long nowMs) {
         mainHandler.removeCallbacks(idleClosePredictor);
         idleClosePredictorScheduled = false;
+        closeHysteresisSinceElapsedMs = 0L;
         dismissImmediately();
         if (screenshotProvider != null) {
             state = State.CAPTURING_FOR_CLOSE;
@@ -1802,6 +1853,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         mainHandler.removeCallbacks(uncurlCaptureTimeout);
         mainHandler.removeCallbacks(idleClosePredictor);
         idleClosePredictorScheduled = false;
+        closeHysteresisSinceElapsedMs = 0L;
         state = State.IDLE;
         capturingForPowerClose = false;
         previewPowerClose = false;

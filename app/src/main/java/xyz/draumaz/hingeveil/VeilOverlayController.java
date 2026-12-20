@@ -58,9 +58,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
 
     private static final int POWER_CLOSE_DURATION_MS = 420;
     private static final int POWER_OPEN_DURATION_MS = 460;
-    // Wake broadcasts can arrive before the panel/backlight is actually visible; hold the dark
-    // dormant veil until the display reports ON, then wait a beat so the reveal is seen.
-    private static final int POWER_OPEN_DISPLAY_SETTLE_MS = 120;
+    // Wake broadcasts can arrive before the panel/backlight is actually visible; start the
+    // reveal as soon as the display reports ON so it is not held behind a display settle or
+    // a blocking fresh screenshot while SurfaceFlinger is still powering the panels.
+    private static final int POWER_OPEN_DISPLAY_SETTLE_MS = 0;
     private static final int POWER_OPEN_DISPLAY_TIMEOUT_MS = 1400;
 
     private static final float START_ANGLE_DEG = 5f;
@@ -1108,9 +1109,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
         if ((ready || timedOut) && depthSceneView == null) {
             // Preferred: unfold the exact frame that was folded away at power-off. It is available
-            // instantly, so no black hold beyond the normal display-on settle.
+            // instantly even on the lockscreen; never block the wake reveal on a fresh
+            // takeScreenshot() (ScreenCapture waits for SurfaceFlinger while it powers the
+            // panels, which added ~0.5 s to screen-on).
             Bitmap cached = wakeSceneBitmap;
-            if (cached != null && !cached.isRecycled() && !isKeyguardLocked()) {
+            if (cached != null && !cached.isRecycled()) {
                 wakeSceneBitmap = null;
                 Log.d(TAG, "POWER OPEN using cached power-off frame for 3D unfold (waited="
                         + waited + "ms, displayOn=" + powerOpenSawDisplayOn + ")");
@@ -1120,23 +1123,6 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             }
             if (cached != null) {
                 recycleWakeScene();
-            }
-            if (ready && screenshotProvider != null && !powerOpenCaptureRequested) {
-                // No matching cache (wake after timeout/hall sleep, or lockscreen now shown):
-                // grab the freshly woken screen, then unfold it in 3D.
-                powerOpenCaptureRequested = true;
-                powerOpenWaitingForScreenshot = true;
-                final int gen = powerOpenGeneration;
-                Log.d(TAG, "POWER OPEN requesting wake screenshot (waited=" + waited + "ms)");
-                try {
-                    screenshotProvider.capture(bmp -> mainHandler.post(
-                            () -> onPowerOpenScreenshot(bmp, gen)));
-                    mainHandler.postDelayed(powerOpenScreenshotTimeout, 700L);
-                    return;
-                } catch (Throwable t) {
-                    Log.w(TAG, "Wake screenshot threw; using non-3D reveal", t);
-                    powerOpenWaitingForScreenshot = false;
-                }
             }
         }
         beginPowerOpeningFrames();

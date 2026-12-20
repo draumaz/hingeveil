@@ -1,14 +1,14 @@
 # HingeVeil
 
-Standalone prototype Android app (`xyz.draumaz.hingeveil`) for the **Surface Duo 1** (Android 17 / Kuu `5.4.302-kuu-5.4+`) implementing a bidirectional **`5° ↔ 175°`** hinge-tracked dark-glass Gaussian blur + 3D perspective depth veil, designed to mask the brief black wake flash and serve as the reference implementation for direct integration into the **Kuu** ROM.
+Standalone prototype Android app (`xyz.draumaz.hingeveil`) for the **Surface Duo 1** (Android 17 / Kuu `5.4.302-kuu-5.4+`) implementing a bidirectional **`5° ↔ 180°`** hinge-tracked dark-glass Gaussian blur + 3D perspective depth veil, designed to mask the brief black wake flash and serve as the reference implementation for direct integration into the **Kuu** ROM.
 
 ## Features
 
-- **Opening (`5° → 175°`)**:
-  - Attaches immediately on `ACTION_SCREEN_ON` (when waking from closed, `< 170°`) using `TYPE_ACCESSIBILITY_OVERLAY` (renders above Keyguard/lockscreen, status bar, nav bar, and apps).
+- **Opening (`5° → 180°`)**:
+  - Attaches immediately on `ACTION_SCREEN_ON` (when waking from closed, `< 175°`) using `TYPE_ACCESSIBILITY_OVERLAY` (renders above Keyguard/lockscreen, status bar, nav bar, and apps).
   - Combines live SurfaceFlinger `KawaseDualFilterV2` Gaussian blur (`FLAG_BLUR_BEHIND` + `FLAG_DIM_BEHIND`, `1.35× maxBlurPx * inv^1.75`, `SMOOTHING_RATE = 8.5f`) with a GPU-blurred 3D book-fold perspective frame (`WakeFrameView`, `RenderEffect.createBlurEffect`) and directional dark hinge-emanating gradient (`HingeVeilView`).
-- **Closing (`175° → 0°`) & Test Demo**:
-  - Detects active closing below `175°` (`≥ 4°` drop within `500 ms`, ignoring folded-back `180°–360°`).
+- **Closing (`180° → 0°`) & Test Demo**:
+  - Detects active closing below `180°` (`≥ 4°` drop within `500 ms`, ignoring folded-back `180°–360°`).
   - Captures the live display via `AccessibilityService.takeScreenshot()`, splits along the center hinge, and renders both halves in **true 3D perspective** (`DepthSceneView` via `android.graphics.Camera`: Z-depth recession into black space + symmetric `±24°` book-fold rotation around the hinge) with GPU `RenderEffect.createBlurEffect` + dark hinge crease shadow.
   - Holds dark near closed (`≤ 12°`) until `ACTION_SCREEN_OFF`; stopping mid-close (`600 ms`) or reopening smoothly swings back to clear.
 - **Power Button (`root` / `Shizuku`)**:

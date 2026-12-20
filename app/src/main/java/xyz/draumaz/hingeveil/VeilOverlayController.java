@@ -197,6 +197,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private boolean hasSeenMotion = false;
     private boolean closingSession = false;
     private float latestAngleDeg = -1f;
+    private float closingStartAngleDeg = 0f;
     private float hingeSampleAngle = -1f;
     private long hingeSampleTimeMs = 0L;
     private float hingeVelocityDegPerMs = 0f;
@@ -377,7 +378,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 }
             }
 
-            targetProgress = angleToProgress(angleDeg);
+            targetProgress = trackingProgressForAngle(angleDeg);
             if (!closingSession && angleDeg >= COMPLETE_ANGLE_DEG) {
                 startFinishing(now);
             }
@@ -423,6 +424,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     private void resetHingePrediction() {
+        closingStartAngleDeg = 0f;
         hingeSampleAngle = -1f;
         hingeSampleTimeMs = 0L;
         hingeVelocityDegPerMs = 0f;
@@ -437,7 +439,15 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
      */
     private void applyHingePrediction(long nowElapsedMs) {
         if (state != State.TRACKING) return;
-        targetProgress = angleToProgress(predictHingeAngle(nowElapsedMs));
+        targetProgress = trackingProgressForAngle(predictHingeAngle(nowElapsedMs));
+    }
+
+    private float trackingProgressForAngle(float angleDeg) {
+        if (closingSession && closingStartAngleDeg > START_ANGLE_DEG + 1f) {
+            return clamp01((angleDeg - START_ANGLE_DEG)
+                    / (closingStartAngleDeg - START_ANGLE_DEG));
+        }
+        return angleToProgress(angleDeg);
     }
 
     /** Extrapolated hinge angle at now (or the last sample when motion is quiet). */
@@ -892,6 +902,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         receivedSampleSinceWake = false;
         hasSeenMotion = false;
         closingSession = false;
+        closingStartAngleDeg = 0f;
         previewPowerClose = false;
         lastFrameNanos = 0L;
 
@@ -1223,18 +1234,18 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
      */
     private void attachClosingOverlay(float currentAngle, long nowMs) {
         dismissImmediately();
-        float initialProgress = angleToProgress(currentAngle);
-        float inv = 1f - clamp01(initialProgress);
-        int initBlur = Math.max(1, Math.round(prefs.getMaxBlurPx() * (float) Math.pow(inv, 2.1)));
-        float initDim = Math.max(0.005f, (float) Math.pow(inv, 2.6) * 0.45f);
-        attachOverlay(initBlur, initDim, null);
+        attachOverlay(1, 0.005f, null);
         if (!attached) {
             state = State.IDLE;
             return;
         }
         state = State.TRACKING;
-        displayProgress = initialProgress;
-        targetProgress = initialProgress;
+        // Start from a completely clear frame and map closing progress relative to the angle at
+        // which closing began; avoids jumping straight into a mid-strength blur/frame when the
+        // detection/confirmation lags the physical fold.
+        closingStartAngleDeg = Math.max(currentAngle, START_ANGLE_DEG + 1f);
+        displayProgress = 1f;
+        targetProgress = 1f;
         startTimeMs = nowMs;
         lastMotionTimeMs = nowMs;
         firstWakeAngle = currentAngle;
@@ -1247,7 +1258,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         applyVisuals(displayProgress, true);
         Choreographer.getInstance().postFrameCallback(this);
         Log.d(TAG, String.format(java.util.Locale.US,
-                "Veil attached for CLOSE at %.2f° (live, non-3D)", currentAngle));
+                "Veil attached for CLOSE at %.2f° (live, non-3D, subtle start)", currentAngle));
     }
 
     private void startFinishing(long nowMs) {

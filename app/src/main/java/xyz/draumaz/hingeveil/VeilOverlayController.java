@@ -31,7 +31,7 @@ import android.view.Gravity;
 
 /**
  * Fullscreen black + hardware Gaussian blur + 3D receding-into-space perspective veil
- * synchronized to the Surface Duo hinge across 5° <-> 145° (both opening and closing).
+ * synchronized to the Surface Duo hinge across 5° <-> 160° (both opening and closing).
  */
 public final class VeilOverlayController implements Choreographer.FrameCallback {
     private static final String TAG = "HingeVeil";
@@ -60,10 +60,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private static final int POWER_OPEN_DISPLAY_TIMEOUT_MS = 1400;
 
     private static final float START_ANGLE_DEG = 5f;
-    private static final float END_ANGLE_DEG = 145f;
-    private static final float COMPLETE_ANGLE_DEG = 142f;
-    private static final float SKIP_IF_ALREADY_OPEN_DEG = 140f;
-    private static final float CLOSE_TRIGGER_ANGLE_DEG = 143f;
+    private static final float END_ANGLE_DEG = 160f;
+    private static final float COMPLETE_ANGLE_DEG = 157f;
+    private static final float SKIP_IF_ALREADY_OPEN_DEG = 155f;
+    private static final float CLOSE_TRIGGER_ANGLE_DEG = 160f;
     private static final float CLOSE_ARM_DROP_DEG = 4f;
     private static final float NEAR_CLOSED_HOLD_DEG = 12f;
     private static final float MOTION_THRESHOLD_DEG = 0.5f;
@@ -162,6 +162,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private long panelRevealStartMs = 0L;
     private final Runnable foldCurlCaptureTimeout = this::onFoldCurlCaptureTimeout;
     private final Runnable uncurlCaptureTimeout = this::onUncurlCaptureTimeout;
+    private final Runnable idleClosePredictor = this::runIdleClosePredictor;
+    private boolean idleClosePredictorScheduled = false;
 
     private FrameLayout rootContainer;
     private DepthSceneView depthSceneView;
@@ -199,7 +201,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private float hingeSampleIntervalMs = HINGE_DEFAULT_INTERVAL_MS;
     private float hingePredictedAngle = -1f;
 
-    // Tracks downward closing motion while IDLE so folding 145° -> 0° engages the reverse 3D veil.
+    // Tracks downward closing motion while IDLE so folding 160° -> 0° engages the reverse 3D veil.
     private float idleAnchorAngle = -1f;
     private long idleAnchorTimeMs = 0L;
 
@@ -331,6 +333,9 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                     return;
                 }
                 handleIdleAngleForClose(angleDeg, now);
+                if (state == State.IDLE) {
+                    scheduleIdleClosePrediction();
+                }
                 return;
             }
             if (state == State.FOLD_CURL || state == State.UNCURL || state == State.PANEL_REVEAL) {
@@ -762,6 +767,51 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         idleAnchorAngle = latestAngleDeg;
         idleAnchorTimeMs = SystemClock.uptimeMillis();
         Log.d(TAG, "UNCURL complete");
+    }
+
+    /**
+     * The hinge HAL samples sparsely (~150-250 ms) while folding quickly, so a hard 160°
+     * threshold on raw samples can first be seen at 145°. Extrapolate the in-flight fold at
+     * 16 ms intervals while IDLE and fire the close animation right as it crosses 160°.
+     */
+    private void scheduleIdleClosePrediction() {
+        if (!prefs.isEnabled() || !isInteractive()) return;
+        if (hingeSampleAngle < 0f || hingeVelocityDegPerMs >= -HINGE_MIN_VELOCITY_DEG_PER_MS) return;
+        if (hingeSampleAngle <= CLOSE_TRIGGER_ANGLE_DEG) return;
+        if (hingeSampleAngle > END_ANGLE_DEG + 45f) return;
+        if (idleAnchorAngle < 0f
+                || (idleAnchorAngle - CLOSE_TRIGGER_ANGLE_DEG) < CLOSE_ARM_DROP_DEG) return;
+        if (!idleClosePredictorScheduled) {
+            idleClosePredictorScheduled = true;
+            mainHandler.postDelayed(idleClosePredictor, 16L);
+        }
+    }
+
+    private void runIdleClosePredictor() {
+        idleClosePredictorScheduled = false;
+        if (state != State.IDLE || !prefs.isEnabled() || !isInteractive()) return;
+        if (hingeSampleAngle < 0f
+                || hingeVelocityDegPerMs >= -HINGE_MIN_VELOCITY_DEG_PER_MS) return;
+        long nowElapsed = SystemClock.elapsedRealtime();
+        long gap = nowElapsed - hingeSampleTimeMs;
+        long cap = (long) (hingeSampleIntervalMs * HINGE_PREDICT_HOLD_FACTOR);
+        if (gap <= 0L || gap > cap + (long) HINGE_PREDICT_FADE_MS + 40L) return;
+        float predicted = predictHingeAngle(nowElapsed);
+        if (predicted > END_ANGLE_DEG + 45f) return;
+        long nowMs = SystemClock.uptimeMillis();
+        if (predicted <= CLOSE_TRIGGER_ANGLE_DEG) {
+            if (idleAnchorAngle >= 0f
+                    && (nowMs - idleAnchorTimeMs) <= IDLE_WINDOW_RESET_MS
+                    && (idleAnchorAngle - predicted) >= CLOSE_ARM_DROP_DEG) {
+                Log.d(TAG, String.format(java.util.Locale.US,
+                        "Predictive CLOSE trigger at %.1f° (anchor=%.1f°)",
+                        predicted, idleAnchorAngle));
+                beginClosing(predicted, nowMs);
+                return;
+            }
+        }
+        idleClosePredictorScheduled = true;
+        mainHandler.postDelayed(idleClosePredictor, 16L);
     }
 
     private void handleIdleAngleForClose(float angleDeg, long nowMs) {
@@ -1239,6 +1289,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     private void beginClosing(float currentAngle, long nowMs) {
+        mainHandler.removeCallbacks(idleClosePredictor);
+        idleClosePredictorScheduled = false;
         dismissImmediately();
         if (screenshotProvider != null) {
             state = State.CAPTURING_FOR_CLOSE;
@@ -1748,6 +1800,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         mainHandler.removeCallbacks(powerOpenScreenshotTimeout);
         mainHandler.removeCallbacks(foldCurlCaptureTimeout);
         mainHandler.removeCallbacks(uncurlCaptureTimeout);
+        mainHandler.removeCallbacks(idleClosePredictor);
+        idleClosePredictorScheduled = false;
         state = State.IDLE;
         capturingForPowerClose = false;
         previewPowerClose = false;

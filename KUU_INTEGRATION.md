@@ -19,15 +19,15 @@ In the standalone prototype, `AccessibilityService`, `RootHelper`, `ShizukuHelpe
 Port `VeilOverlayController.java` (including `DepthSceneView`, `WakeFrameView`, and `HingeVeilView`) to `aosp/packages/thain/services/PostureProcessor/src/main/kotlin/com/thain/duo/controllers/HingeVeilController.kt` (or keep as Java directly in `src/main/java/com/thain/duo/controllers/` — `Android.bp` already compiles `src/main/**/*.java` and `src/main/**/*.kt` with zero extra deps!).
 
 ### Tuned constants (hardware-verified on Duo 1)
-- **Angle range**: `START_ANGLE_DEG = 5f`, `END_ANGLE_DEG = 145f`, `COMPLETE_ANGLE_DEG = 142f`, `SKIP_IF_ALREADY_OPEN_DEG = 140f`.
-- **Closing trigger**: `CLOSE_TRIGGER_ANGLE_DEG = 143f`, `CLOSE_ARM_DROP_DEG = 4f`, `IDLE_WINDOW_RESET_MS = 500L`, `NEAR_CLOSED_HOLD_DEG = 12f` (ignores `> 190°` folded-back single-screen range).
+- **Angle range**: `START_ANGLE_DEG = 5f`, `END_ANGLE_DEG = 160f`, `COMPLETE_ANGLE_DEG = 157f`, `SKIP_IF_ALREADY_OPEN_DEG = 155f`.
+- **Closing trigger**: `CLOSE_TRIGGER_ANGLE_DEG = 160f`, `CLOSE_ARM_DROP_DEG = 4f`, `IDLE_WINDOW_RESET_MS = 500L`, `NEAR_CLOSED_HOLD_DEG = 12f` (ignores `> 205°` folded-back single-screen range; curl animation handles 180°–360°). While IDLE, a 16 ms predictive extrapolator starts the close as the in-flight fold crosses 160° between sparse hinge samples (instead of waiting for a raw sample near 145°).
 - **Motion & smoothing**: `MOTION_THRESHOLD_DEG = 0.5f`, `MOTION_ARM_DELTA_DEG = 4f`, `DEFAULT_STOP_TIMEOUT_MS = 600`, `DEFAULT_FINISH_FADE_MS = 260`, `NO_MOTION_FALLBACK_MS = 2200L`, `SMOOTHING_RATE = 8.5f`, dim update epsilon `0.001f`.
 - **Sensor**: `sensorManager.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)` at `SensorManager.SENSOR_DELAY_FASTEST` **only while interactive**; unregister on `ACTION_SCREEN_OFF` / `MSG_TURN_OFF_SENSORS` for zero idle drain.
-- **Opening visual layers (`5° → 145°`)**:
+- **Opening visual layers (`5° → 160°`)**:
   - Live `FLAG_DIM_BEHIND | FLAG_BLUR_BEHIND` on `mDimSurface` (`openBlurPx = maxBlurPx * 1.35f * inv^1.75`, `baseDim = inv^2.5 * 0.48f`, live floor `1 px / 0.005` so AOSP `DimmerAnimationHelper` hits its zero-latency `setCurrentState()` fast path).
   - `WakeFrameView`: 3D perspective book-fold black border blurred with GPU `RenderEffect.createBlurEffect(max(18, blurPx * 0.42f))` (eliminates sharp vector edges and matches closing softness).
   - `HingeVeilView`: symmetric 5-stop dark gradient (`edgeAlpha = inv^3.0`, `midAlpha = inv^1.85`, `hingeAlpha = inv^1.15`, `spread = 0.08 + 0.40 * inv^0.85`, `rgb(0,0,0)` / `rgb(2,3,5)`) + pure-black hinge crease shadow (`creaseAlpha = inv^0.9 * 0.55`, span `0.04 + 0.22 * inv`), auto vertical in landscape and horizontal in portrait.
-- **Closing visual layers (`145° → 0°`)**:
+- **Closing visual layers (`160° → 0°`)**:
   - `DepthSceneView` over pure `Color.BLACK` void: captures live display, splits along hinge, applies `android.graphics.Camera` (`setLocation(0, 0, -14f)`, `zDepth = inv^1.25 * 460f`, `±24°` symmetric `rotateY`/`rotateX` pivoted at center hinge) + GPU `RenderEffect.createBlurEffect(blurPx * 0.42f)`.
   - `HingeVeilView` dark gradient + crease shadow layered on top.
 
@@ -60,8 +60,8 @@ Standalone `HingeVeil` also animates the 180° ↔ 360° folded-back range using
 ## 4. Build, Verify & Export in Kuu
 
 ```bash
-<workspace>/kuu/skills/duo-de-system-image-build/scripts/build-image.sh <workspace>/aosp fast
-<workspace>/kuu/skills/duo-de-system-image-build/scripts/verify-image.sh <workspace>/aosp  # require IMAGE_OK
+<workspace>/kuu/skills/kuu-system-image-build/scripts/build-image.sh <workspace>/aosp fast
+<workspace>/kuu/skills/kuu-system-image-build/scripts/verify-image.sh <workspace>/aosp  # require IMAGE_OK
 adb -s <serial> reboot fastboot
 fastboot -s <serial> flash system <workspace>/aosp/out/target/product/tdgsi_arm64_ab/system.img
 fastboot -s <serial> reboot

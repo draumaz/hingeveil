@@ -163,6 +163,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private boolean curlReverting = false;
     private boolean curlDemo = false;
     private boolean uncurlDemo = false;
+    private boolean uncurlReverting = false;
     private long curlDemoStartMs = 0L;
     private long panelRevealStartMs = 0L;
     private final Runnable idleClosePredictor = this::runIdleClosePredictor;
@@ -336,6 +337,9 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             pollDisplayComposition(now);
             if (state == State.IDLE) {
                 if (maybeStartFoldBackCurl(angleDeg)) {
+                    return;
+                }
+                if (maybeStartCurlForward(angleDeg)) {
                     return;
                 }
                 handleIdleAngleForClose(angleDeg, now);
@@ -524,7 +528,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         Log.d(TAG, "Display composition " + prev + " -> " + composition);
         if (notify && prev >= 0) {
             if (composition != COMPOSITION_DUAL) {
-                if (state == State.FOLD_CURL) {
+                if (state == State.FOLD_CURL || state == State.UNCURL) {
                     onSwitchedToSingle();
                 }
             } else if (prev != COMPOSITION_DUAL) {
@@ -574,6 +578,16 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         if (angleDeg <= CURL_TRIGGER_ANGLE_DEG) return false;
         if (hingeVelocityDegPerMs <= CURL_TRIGGER_MIN_VELOCITY_DEG_PER_MS) return false;
         startFoldBackCurl();
+        return true;
+    }
+
+    /** Unfolding in the folded-back range (300° -> 180°) without a composition event. */
+    private boolean maybeStartCurlForward(float angleDeg) {
+        if (!prefs.isEnabled() || !isInteractive()) return false;
+        if (!isDualDisplayNow()) return false;
+        if (angleDeg <= CURL_START_ANGLE_DEG + 10f || angleDeg > CURL_END_ANGLE_DEG) return false;
+        if (hingeVelocityDegPerMs >= -CURL_TRIGGER_MIN_VELOCITY_DEG_PER_MS) return false;
+        startUncurl();
         return true;
     }
 
@@ -655,21 +669,27 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         hideCurtain();
         removeMainOverlay();
         uncurlDemo = false;
+        uncurlReverting = false;
         curlStationarySide = lastSingleComposition;
         state = State.UNCURL;
-        displayProgress = 0f;
-        targetProgress = 1f;
+        // Reverse of curl-back, driven by hinge angle from 300° (curled) to 180° (flat).
+        float angleNow = predictHingeAngle(SystemClock.elapsedRealtime());
+        float initialProgress = curlProgressForAngle(angleNow);
+        displayProgress = initialProgress;
+        targetProgress = initialProgress;
         startTimeMs = SystemClock.uptimeMillis();
         lastFrameNanos = 0L;
-        // Forward single-panel opening animation for the returning panel.
         attachSinglePanelOverlay(curlStationarySide);
-        applyCurlVisuals(0f);
+        applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
-        Log.d(TAG, "UNCURL start stationary=" + curlStationarySide);
+        Log.d(TAG, String.format(java.util.Locale.US,
+                "UNCURL start angle=%.1f° stationary=%d progress=%.2f",
+                angleNow, curlStationarySide, initialProgress));
     }
 
     private void finishUncurl() {
         uncurlDemo = false;
+        uncurlReverting = false;
         hideCurtain();
         dismissImmediately();
         state = State.IDLE;
@@ -1384,15 +1404,39 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 Choreographer.getInstance().postFrameCallback(this);
             }
         } else if (state == State.UNCURL) {
-            float t = clamp01((nowMs - startTimeMs) / (float) UNCURL_DURATION_MS);
-            float eased = t * t * (3f - 2f * t);
-            displayProgress = eased;
-            applyCurlVisuals(displayProgress);
-            if (t >= 1f) {
-                finishUncurl();
-                return;
+            if (uncurlDemo) {
+                float t = clamp01((nowMs - startTimeMs) / (float) UNCURL_DURATION_MS);
+                float eased = t * t * (3f - 2f * t);
+                displayProgress = eased;
+                applyCurlVisuals(displayProgress);
+                if (t >= 1f) {
+                    finishUncurl();
+                    return;
+                }
+                Choreographer.getInstance().postFrameCallback(this);
+            } else {
+                long elapsed = SystemClock.elapsedRealtime();
+                float angle = predictHingeAngle(elapsed);
+                if (!uncurlReverting
+                        && (elapsed - hingeSampleTimeMs) > CURL_IDLE_REVERT_MS) {
+                    uncurlReverting = true;
+                    Log.d(TAG, "Curl forward idle timeout; clearing");
+                }
+                if (uncurlReverting || angle <= CURL_START_ANGLE_DEG) {
+                    targetProgress = 1f;
+                } else {
+                    targetProgress = curlProgressForAngle(angle);
+                }
+                float factor = 1f - (float) Math.exp(-dtSec * SMOOTHING_RATE);
+                displayProgress += (targetProgress - displayProgress) * factor;
+                displayProgress = clamp01(displayProgress);
+                applyCurlVisuals(displayProgress);
+                if (targetProgress >= 0.999f && displayProgress >= 0.992f) {
+                    finishUncurl();
+                    return;
+                }
+                Choreographer.getInstance().postFrameCallback(this);
             }
-            Choreographer.getInstance().postFrameCallback(this);
         } else if (state == State.PANEL_REVEAL) {
             float t = clamp01((nowMs - startTimeMs) / (float) PANEL_REVEAL_DURATION_MS);
             float eased = t * t * (3f - 2f * t);
@@ -1573,12 +1617,15 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             int ow = or - ol;
             int oh = ob - ot;
             if (ow <= 0 || oh <= 0) return;
-            if ((nw != ow || nh != oh) && state == State.FOLD_CURL
+            if ((nw != ow || nh != oh)
+                    && (state == State.FOLD_CURL || state == State.UNCURL)
                     && Math.max(nw, nh) < 2200) {
-                // Display shrank to a single panel while curling.
+                // Display shrank to a single panel while curling/uncurling.
                 container.setVisibility(View.INVISIBLE);
                 mainHandler.post(() -> {
-                    if (state == State.FOLD_CURL) onSwitchedToSingle();
+                    if (state == State.FOLD_CURL || state == State.UNCURL) {
+                        onSwitchedToSingle();
+                    }
                 });
             }
         });
@@ -1761,6 +1808,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         curlReverting = false;
         curlDemo = false;
         uncurlDemo = false;
+        uncurlReverting = false;
         hideCurtain();
         removeMainOverlay();
     }

@@ -40,10 +40,10 @@ The standalone app now also takes over power-button screen off/on:
 
 ### Folded-Back Single-Panel Curl / Uncurl
 
-Standalone `HingeVeil` also animates the 180° ↔ 360° folded-back range using the Kuu `duo_display_composition` setting:
-- **Curl (dual → single)**: angle rises past ~192°; `CurlSceneView` keeps the stationary half flat and rotates the second panel backward around the hinge (angle 180°→300° → curl 0→1) with blur/crease/fade; when composition switches to single (0/1), overlay hides synchronously and a dark single-screen reveal covers the relayout/launcher restart.
-- **Uncurl (single → dual)**: composition 0/1 → 2 triggers a curtain over the returning panel + fresh dual screenshot + reverse 460 ms 3D uncurl, falling back to a curtain fade.
-- **ROM port**: PostureProcessor already owns the composition switch; in ROM it can drive the same controller states directly before `setForcedDisplaySize`/`setComposition` (start curl ahead of the switch, reveal after; start uncurl on promote) instead of observing `duo_display_composition` and overlay resize.
+Standalone `HingeVeil` animates the 180° ↔ 360° folded-back range by adapting the standard opening animation to one panel:
+- **Curl (dual → single)**: angle rises past ~192°. A half-display overlay window over the moving panel applies the same live `FLAG_BLUR_BEHIND` (`1.35× maxBlurPx * inv^1.75`), local dim (`inv^2.5 * 0.48`), blurred 3D wake frame (`SinglePanelFrameView`) and hinge gradient/crease (`SinglePanelVeilView`) as the standard two-panel opening, reversed from clear at 180° to dark at 300° while the stationary panel stays live. When `duo_display_composition` switches to 0/1 (or the moving-half window resizes to single), `PANEL_REVEAL` fades a dark curtain into the single-screen UI.
+- **Uncurl (single → dual)**: composition 0/1 → 2 plays the forward 460 ms single-panel opening animation on the returning panel, then dismisses to live dual screen.
+- **ROM port**: drive the same controller states directly from `PostureProcessor` around `setForcedDisplaySize`/`setComposition`; no screenshots or CurtainView half-curtain needed for the curl itself.
 
 ## 3. Companion ROM Changes
 

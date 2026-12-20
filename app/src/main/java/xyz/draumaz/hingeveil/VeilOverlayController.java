@@ -96,9 +96,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private static final long CURL_IDLE_REVERT_MS = 2000L;
     private static final int UNCURL_DURATION_MS = 460;
     private static final int PANEL_REVEAL_DURATION_MS = 380;
+    private static final int HINGE_EDGE_LEFT = 0;
+    private static final int HINGE_EDGE_RIGHT = 1;
+    private static final int HINGE_EDGE_TOP = 2;
+    private static final int HINGE_EDGE_BOTTOM = 3;
     private static final long PANEL_REVEAL_HOLD_MS = 90L;
-    private static final int CURL_SCREENSHOT_TIMEOUT_MS = 650;
-    private static final int UNCURL_SCREENSHOT_TIMEOUT_MS = 700;
     private static final String KEY_DUO_COMPOSITION = "duo_display_composition";
     private static final int COMPOSITION_LEFT = 0;
     private static final int COMPOSITION_RIGHT = 1;
@@ -155,17 +157,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private int lastSingleComposition = COMPOSITION_LEFT;
     private long lastCompositionPollMs = 0L;
     private int curlStationarySide = COMPOSITION_LEFT; // 0 = left/top stays, 1 = right/bottom stays
-    private boolean curlCapturePending = false;
-    private int curlGeneration = 0;
     private boolean curlReverting = false;
     private boolean curlDemo = false;
-    private boolean uncurlCapturePending = false;
-    private int uncurlGeneration = 0;
     private boolean uncurlDemo = false;
     private long curlDemoStartMs = 0L;
     private long panelRevealStartMs = 0L;
-    private final Runnable foldCurlCaptureTimeout = this::onFoldCurlCaptureTimeout;
-    private final Runnable uncurlCaptureTimeout = this::onUncurlCaptureTimeout;
     private final Runnable idleClosePredictor = this::runIdleClosePredictor;
     private boolean idleClosePredictorScheduled = false;
     private long closeHysteresisSinceElapsedMs = 0L;
@@ -174,7 +170,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private DepthSceneView depthSceneView;
     private WakeFrameView wakeFrameView;
     private HingeVeilView veilView;
-    private CurlSceneView curlSceneView;
+    private SinglePanelFrameView singleFrameView;
+    private SinglePanelVeilView singleVeilView;
     private WindowManager.LayoutParams layoutParams;
     private boolean attached = false;
     private Bitmap capturedBitmap;
@@ -571,13 +568,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         mainHandler.removeCallbacks(idleClosePredictor);
         idleClosePredictorScheduled = false;
         closeHysteresisSinceElapsedMs = 0L;
-        mainHandler.removeCallbacks(foldCurlCaptureTimeout);
         hideCurtain();
         removeMainOverlay();
-        curlGeneration++;
         curlDemo = false;
         curlReverting = false;
-        curlCapturePending = false;
         curlStationarySide = lastSingleComposition;
         Choreographer.getInstance().removeFrameCallback(this);
         state = State.FOLD_CURL;
@@ -585,83 +579,29 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         long now = SystemClock.uptimeMillis();
         startTimeMs = now;
         lastFrameNanos = 0L;
+        // Reversed, single-panel adaptation of the standard opening veil: live blur/dim +
+        // blurred 3D wake frame + hinge gradient/crease over only the curling panel.
+        attachSinglePanelOverlay(curlStationarySide);
         targetProgress = curlProgressForAngle(predictHingeAngle(SystemClock.elapsedRealtime()));
         Log.d(TAG, String.format(java.util.Locale.US,
                 "FOLD CURL start angle=%.1f° stationary=%d target=%.2f",
                 predictHingeAngle(SystemClock.elapsedRealtime()), curlStationarySide, targetProgress));
-        if (screenshotProvider != null) {
-            curlCapturePending = true;
-            final int gen = curlGeneration;
-            try {
-                screenshotProvider.capture(bmp -> mainHandler.post(() -> onFoldCurlScreenshot(bmp, gen)));
-                mainHandler.postDelayed(foldCurlCaptureTimeout, CURL_SCREENSHOT_TIMEOUT_MS);
-            } catch (Throwable t) {
-                curlCapturePending = false;
-                Log.w(TAG, "Fold curl screenshot threw; using curtain", t);
-                showCurtain(curlStationarySide, 1f - displayProgress, false);
-            }
-        } else {
-            showCurtain(curlStationarySide, 1f - displayProgress, false);
-        }
+        applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
     }
 
-    private void onFoldCurlScreenshot(Bitmap bmp, int gen) {
-        if (gen != curlGeneration || state != State.FOLD_CURL) {
-            if (bmp != null) bmp.recycle();
-            return;
-        }
-        if (curlCapturePending) {
-            curlCapturePending = false;
-            mainHandler.removeCallbacks(foldCurlCaptureTimeout);
-        }
-        if (bmp == null || !isDualBitmap(bmp)) {
-            if (bmp != null) bmp.recycle();
-            Log.w(TAG, "Fold curl screenshot unavailable; using curtain fallback");
-            showCurtain(curlStationarySide, 1f - displayProgress, false);
-            return;
-        }
-        attachCurlOverlay(bmp, curlStationarySide);
-        if (curlSceneView == null) {
-            if (bmp != null) bmp.recycle();
-            showCurtain(curlStationarySide, 1f - displayProgress, false);
-            return;
-        }
-        hideCurtain();
-        applyCurlVisuals(displayProgress);
-        Log.d(TAG, "Fold curl 3D scene attached");
-    }
-
-    private void onFoldCurlCaptureTimeout() {
-        if (state != State.FOLD_CURL || !curlCapturePending) return;
-        curlCapturePending = false;
-        curlGeneration++;
-        Log.w(TAG, "Fold curl screenshot timed out; using curtain fallback");
-        if (curlSceneView == null) {
-            showCurtain(curlStationarySide, 1f - displayProgress, false);
-        }
-    }
-
     private void finishFoldCurl(boolean reveal) {
-        mainHandler.removeCallbacks(foldCurlCaptureTimeout);
-        curlGeneration++;
-        curlCapturePending = false;
         curlReverting = false;
         curlDemo = false;
         hideCurtain();
         dismissImmediately();
-        if (reveal) {
-            state = State.IDLE;
-            idleAnchorAngle = latestAngleDeg;
-            idleAnchorTimeMs = SystemClock.uptimeMillis();
-            Log.d(TAG, "FOLD CURL reverted to flat");
-        }
+        state = State.IDLE;
+        idleAnchorAngle = latestAngleDeg;
+        idleAnchorTimeMs = SystemClock.uptimeMillis();
+        Log.d(TAG, "FOLD CURL reverted to flat");
     }
 
     private void onSwitchedToSingle() {
-        mainHandler.removeCallbacks(foldCurlCaptureTimeout);
-        curlGeneration++;
-        curlCapturePending = false;
         curlReverting = false;
         curlDemo = false;
         hideCurtain();
@@ -680,7 +620,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         panelRevealStartMs = SystemClock.uptimeMillis() + PANEL_REVEAL_HOLD_MS;
         startTimeMs = panelRevealStartMs;
         lastFrameNanos = 0L;
-        showCurtain(COMPOSITION_LEFT, 1f, true);
+        showCurtainCoverAll(1f);
         Choreographer.getInstance().postFrameCallback(this);
         Log.d(TAG, "Panel switch -> single; revealing single-screen UI");
     }
@@ -699,75 +639,23 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             }, 24L);
             return;
         }
-        mainHandler.removeCallbacks(uncurlCaptureTimeout);
         hideCurtain();
         removeMainOverlay();
-        uncurlGeneration++;
         uncurlDemo = false;
-        uncurlCapturePending = false;
         curlStationarySide = lastSingleComposition;
         state = State.UNCURL;
         displayProgress = 0f;
         targetProgress = 1f;
         startTimeMs = SystemClock.uptimeMillis();
         lastFrameNanos = 0L;
-        showCurtain(curlStationarySide, 1f, false);
-        Log.d(TAG, "UNCURL start stationary=" + curlStationarySide);
-        if (screenshotProvider != null) {
-            uncurlCapturePending = true;
-            final int gen = uncurlGeneration;
-            try {
-                screenshotProvider.capture(bmp -> mainHandler.post(() -> onUncurlScreenshot(bmp, gen)));
-                mainHandler.postDelayed(uncurlCaptureTimeout, UNCURL_SCREENSHOT_TIMEOUT_MS);
-            } catch (Throwable t) {
-                uncurlCapturePending = false;
-                Log.w(TAG, "Uncurl screenshot threw; using curtain fade", t);
-            }
-        }
+        // Forward single-panel opening animation for the returning panel.
+        attachSinglePanelOverlay(curlStationarySide);
+        applyCurlVisuals(0f);
         Choreographer.getInstance().postFrameCallback(this);
-    }
-
-    private void onUncurlScreenshot(Bitmap bmp, int gen) {
-        if (gen != uncurlGeneration || state != State.UNCURL) {
-            if (bmp != null) bmp.recycle();
-            return;
-        }
-        if (uncurlCapturePending) {
-            uncurlCapturePending = false;
-            mainHandler.removeCallbacks(uncurlCaptureTimeout);
-        }
-        if (bmp == null || !isDualBitmap(bmp)) {
-            if (bmp != null) bmp.recycle();
-            Log.w(TAG, "Uncurl screenshot unavailable; using curtain fade fallback");
-            return;
-        }
-        removeMainOverlay();
-        attachCurlOverlayInternal(bmp, curlStationarySide);
-        if (curlSceneView == null) {
-            if (bmp != null) bmp.recycle();
-            return;
-        }
-        applyCurlVisuals(displayProgress);
-        hideCurtain();
-        Log.d(TAG, "Uncurl 3D scene attached");
-    }
-
-    private void onUncurlCaptureTimeout() {
-        if (state != State.UNCURL || !uncurlCapturePending) return;
-        uncurlCapturePending = false;
-        uncurlGeneration++;
-        Log.w(TAG, "Uncurl screenshot timed out; using curtain fade fallback");
-    }
-
-    private static boolean isDualBitmap(Bitmap bmp) {
-        if (bmp == null || bmp.isRecycled()) return false;
-        return Math.max(bmp.getWidth(), bmp.getHeight()) >= 2200;
+        Log.d(TAG, "UNCURL start stationary=" + curlStationarySide);
     }
 
     private void finishUncurl() {
-        mainHandler.removeCallbacks(uncurlCaptureTimeout);
-        uncurlGeneration++;
-        uncurlCapturePending = false;
         uncurlDemo = false;
         hideCurtain();
         dismissImmediately();
@@ -893,23 +781,16 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             powerOpenGeneration++;
             mainHandler.removeCallbacks(powerOpenDisplayCheck);
             mainHandler.removeCallbacks(powerOpenScreenshotTimeout);
-            mainHandler.removeCallbacks(foldCurlCaptureTimeout);
-            mainHandler.removeCallbacks(uncurlCaptureTimeout);
-            curlGeneration++;
-            uncurlGeneration++;
-            curlCapturePending = false;
-            uncurlCapturePending = false;
+            mainHandler.removeCallbacks(idleClosePredictor);
+            idleClosePredictorScheduled = false;
+            closeHysteresisSinceElapsedMs = 0L;
             Choreographer.getInstance().removeFrameCallback(this);
             state = State.IDLE;
-            if (screenshotProvider != null) {
-                screenshotProvider.capture(bmp -> mainHandler.post(() -> startCurlPreviewWithBitmap(bmp)));
-            } else {
-                startCurlPreviewWithBitmap(null);
-            }
+            startCurlPreview();
         });
     }
 
-    private void startCurlPreviewWithBitmap(Bitmap bmp) {
+    private void startCurlPreview() {
         hideCurtain();
         removeMainOverlay();
         curlStationarySide = lastSingleComposition;
@@ -921,20 +802,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         curlDemoStartMs = SystemClock.uptimeMillis();
         startTimeMs = curlDemoStartMs;
         lastFrameNanos = 0L;
-        if (bmp != null && isDualBitmap(bmp)) {
-            attachCurlOverlayInternal(bmp, curlStationarySide);
-            if (curlSceneView == null) {
-                bmp.recycle();
-            }
-        } else if (bmp != null) {
-            bmp.recycle();
-        }
-        if (curlSceneView == null) {
-            showCurtain(curlStationarySide, 1f, false);
-        }
+        attachSinglePanelOverlay(curlStationarySide);
         applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
-        Log.d(TAG, "CURL preview start (3d=" + (curlSceneView != null) + ")");
+        Log.d(TAG, "CURL preview start (single-panel=" + (singleVeilView != null) + ")");
     }
 
     private void beginUncurlDemo() {
@@ -1606,56 +1477,123 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
     }
 
+    /** Reversed/forward single-panel adaptation of the standard two-panel opening visuals. */
     private void applyCurlVisuals(float progress) {
         float inv = 1f - clamp01(progress);
-        int blurPx = Math.round(prefs.getMaxBlurPx() * (float) Math.pow(inv, 2.1));
-        if (curlSceneView != null) {
-            curlSceneView.setCurl(inv, blurPx);
+        int frameBlurPx = Math.round(prefs.getMaxBlurPx() * (float) Math.pow(inv, 2.1));
+        int openBlurPx = Math.round(prefs.getMaxBlurPx() * 1.35f * (float) Math.pow(inv, 1.75));
+        if (state == State.FOLD_CURL || state == State.UNCURL) {
+            // Match the standard opening live floor; dimming is applied locally in the veil
+            // view so the stationary panel stays untouched (FLAG_DIM_BEHIND dims full screen).
+            openBlurPx = Math.max(1, openBlurPx);
         }
-        if (curtainAttached && curtainView != null) {
-            curtainView.setHalfIntensity(inv);
+        if (singleFrameView != null) {
+            singleFrameView.setDepthAndBlur(inv, frameBlurPx);
+        }
+        if (singleVeilView != null) {
+            singleVeilView.setVeilIntensity(inv);
+        }
+        if (attached && rootContainer != null && layoutParams != null
+                && openBlurPx != lastAppliedBlurPx) {
+            lastAppliedBlurPx = openBlurPx;
+            layoutParams.setBlurBehindRadius(openBlurPx);
+            try {
+                windowManager.updateViewLayout(rootContainer, layoutParams);
+            } catch (Exception e) {
+                Log.w(TAG, "single-panel updateViewLayout failed", e);
+            }
         }
     }
 
-    private void attachCurlOverlay(Bitmap bmp, int stationarySide) {
+    /**
+     * Attaches the standard opening veil (live blur/dim + blurred 3D wake frame + hinge
+     * gradient/crease) sized and positioned over only the moving second panel.
+     */
+    private void attachSinglePanelOverlay(int stationarySide) {
         removeMainOverlay();
-        attachCurlOverlayInternal(bmp, stationarySide);
-    }
-
-    private void attachCurlOverlayInternal(Bitmap bmp, int stationarySide) {
-        if (attached || windowManager == null) return;
+        if (windowManager == null) return;
+        int fullW = 0;
+        int fullH = 0;
+        try {
+            android.graphics.Rect b = windowManager.getCurrentWindowMetrics().getBounds();
+            fullW = b.width();
+            fullH = b.height();
+        } catch (Throwable ignored) {
+        }
+        if (fullW <= 0 || fullH <= 0) {
+            Log.w(TAG, "Single-panel overlay: missing display metrics");
+            return;
+        }
+        boolean verticalHinge = fullW >= fullH;
+        boolean movingFirst = stationarySide != COMPOSITION_LEFT;
+        int panelW;
+        int panelH;
+        int x;
+        int y;
+        int hingeEdge;
+        if (verticalHinge) {
+            panelW = fullW / 2;
+            panelH = fullH;
+            x = movingFirst ? 0 : panelW;
+            y = 0;
+            hingeEdge = movingFirst ? HINGE_EDGE_RIGHT : HINGE_EDGE_LEFT;
+        } else {
+            panelW = fullW;
+            panelH = fullH / 2;
+            x = 0;
+            y = movingFirst ? 0 : panelH;
+            hingeEdge = movingFirst ? HINGE_EDGE_BOTTOM : HINGE_EDGE_TOP;
+        }
         FrameLayout container = new FrameLayout(context);
-        container.setBackgroundColor(Color.BLACK);
-        CurlSceneView scene = new CurlSceneView(context, bmp, stationarySide == COMPOSITION_LEFT);
-        container.addView(scene, new FrameLayout.LayoutParams(
+        container.setBackgroundColor(Color.TRANSPARENT);
+        SinglePanelFrameView frame = new SinglePanelFrameView(context, hingeEdge);
+        SinglePanelVeilView veil = new SinglePanelVeilView(context, hingeEdge);
+        container.addView(frame, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        container.addView(veil, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                | WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                windowType,
-                flags,
-                PixelFormat.OPAQUE);
+                panelW, panelH, x, y, windowType, flags, PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.LEFT;
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-        lp.setTitle("HingeVeilCurl");
-        addOverlayLayoutListener(container);
+        lp.setTitle("HingeVeilSinglePanel");
+        container.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int nw = r - l;
+            int nh = b - t;
+            int ow = or - ol;
+            int oh = ob - ot;
+            if (ow <= 0 || oh <= 0) return;
+            if ((nw != ow || nh != oh) && state == State.FOLD_CURL
+                    && Math.max(nw, nh) < 2200) {
+                // Display shrank to a single panel while curling.
+                container.setVisibility(View.INVISIBLE);
+                mainHandler.post(() -> {
+                    if (state == State.FOLD_CURL) onSwitchedToSingle();
+                });
+            }
+        });
         try {
             windowManager.addView(container, lp);
             rootContainer = container;
-            curlSceneView = scene;
+            singleFrameView = frame;
+            singleVeilView = veil;
             layoutParams = lp;
-            capturedBitmap = bmp;
+            capturedBitmap = null;
+            lastAppliedBlurPx = -1;
+            lastAppliedDim = -1f;
             attached = true;
         } catch (Exception e) {
-            Log.e(TAG, "Failed to attach curl overlay", e);
+            Log.e(TAG, "Failed to attach single-panel veil overlay", e);
             attached = false;
         }
     }
 
-    private void showCurtain(int stationarySide, float intensity, boolean coverAll) {
+    private void showCurtainCoverAll(float alpha) {
         if (windowManager == null) return;
         if (!curtainAttached) {
             FrameLayout c = new FrameLayout(context);
@@ -1675,7 +1613,6 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                     PixelFormat.TRANSLUCENT);
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             lp.setTitle("HingeVeilCurtain");
-            addOverlayLayoutListener(c);
             try {
                 windowManager.addView(c, lp);
                 curtainContainer = c;
@@ -1687,12 +1624,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 return;
             }
         }
-        curtainView.setMode(coverAll, stationarySide == COMPOSITION_LEFT);
-        if (coverAll) {
-            curtainView.setCoverAllAlpha(clamp01(intensity));
-        } else {
-            curtainView.setHalfIntensity(clamp01(intensity));
-        }
+        curtainView.setCoverAllAlpha(clamp01(alpha));
     }
 
     private void hideCurtain() {
@@ -1707,39 +1639,6 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         curtainView = null;
         curtainLayoutParams = null;
         curtainAttached = false;
-    }
-
-    private void addOverlayLayoutListener(FrameLayout container) {
-        container.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            int w = r - l;
-            int h = b - t;
-            int pw = or - ol;
-            int ph = ob - ot;
-            if (w <= 0 || h <= 0 || pw <= 0 || ph <= 0) return;
-            boolean wasDual = isMetricsDual(pw, ph);
-            boolean dual = isMetricsDual(w, h);
-            if (wasDual != dual) {
-                onOverlayDisplaySizeChanged(dual);
-            }
-        });
-    }
-
-    private void onOverlayDisplaySizeChanged(boolean dual) {
-        Log.d(TAG, "Overlay metrics changed: dual=" + dual + " state=" + state);
-        if (state == State.FOLD_CURL && !dual) {
-            if (rootContainer != null) {
-                rootContainer.setBackgroundColor(Color.BLACK);
-                if (curlSceneView != null) curlSceneView.setVisibility(View.INVISIBLE);
-            }
-            if (lastKnownComposition == COMPOSITION_DUAL) {
-                lastKnownComposition = -1;
-            }
-            mainHandler.post(() -> {
-                if (state == State.FOLD_CURL) {
-                    onSwitchedToSingle();
-                }
-            });
-        }
     }
 
     private void attachOverlay(int initialBlurPx, float initialDim, Bitmap bmp) {
@@ -1789,8 +1688,6 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             lp.dimAmount = initialDim;
             lp.setBlurBehindRadius(initialBlurPx);
         }
-        addOverlayLayoutListener(container);
-
         try {
             windowManager.addView(container, lp);
             rootContainer = container;
@@ -1845,12 +1742,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         Choreographer.getInstance().removeFrameCallback(this);
         flushFrameStat();
         powerOpenGeneration++;
-        curlGeneration++;
-        uncurlGeneration++;
         mainHandler.removeCallbacks(powerOpenDisplayCheck);
         mainHandler.removeCallbacks(powerOpenScreenshotTimeout);
-        mainHandler.removeCallbacks(foldCurlCaptureTimeout);
-        mainHandler.removeCallbacks(uncurlCaptureTimeout);
         mainHandler.removeCallbacks(idleClosePredictor);
         idleClosePredictorScheduled = false;
         closeHysteresisSinceElapsedMs = 0L;
@@ -1860,8 +1753,6 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         powerOpenWaitingForDisplay = false;
         powerOpenWaitingForScreenshot = false;
         powerOpenCaptureRequested = false;
-        curlCapturePending = false;
-        uncurlCapturePending = false;
         curlReverting = false;
         curlDemo = false;
         uncurlDemo = false;
@@ -1888,7 +1779,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         depthSceneView = null;
         wakeFrameView = null;
         veilView = null;
-        curlSceneView = null;
+        singleFrameView = null;
+        singleVeilView = null;
         layoutParams = null;
         attached = false;
     }
@@ -1903,268 +1795,22 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     /**
-     * Renders one panel of the dual-screen capture fixed and the other curling backward around the
-     * hinge in 3D (render effect blur only on the curling panel) with a hinge crease shadow.
+     * Adapted single-panel half of the standard opening HingeVeilView: a dark glassy gradient
+     * emanating from the hinge edge toward the outer edge plus a hinge crease shadow.
      */
-    private static final class CurlSceneView extends FrameLayout {
-        private final HalfPanelView stationaryView;
-        private final CurlPanelView movingView;
-        private final CreaseOverlayView creaseView;
-        private final boolean stationaryLeft;
-
-        CurlSceneView(Context context, Bitmap bitmap, boolean stationaryLeft) {
-            super(context);
-            this.stationaryLeft = stationaryLeft;
-            setWillNotDraw(false);
-            stationaryView = new HalfPanelView(context, bitmap);
-            movingView = new CurlPanelView(context, bitmap);
-            creaseView = new CreaseOverlayView(context);
-            addView(stationaryView);
-            addView(movingView);
-            addView(creaseView);
-        }
-
-        void setCurl(float inv, int blurPx) {
-            movingView.setCurl(inv, blurPx);
-            creaseView.setIntensity(inv);
-        }
-
-        @Override
-        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            int w = MeasureSpec.getSize(widthMeasureSpec);
-            int h = MeasureSpec.getSize(heightMeasureSpec);
-            int ws = MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY);
-            int hs = MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY);
-            for (int i = 0; i < getChildCount(); i++) {
-                getChildAt(i).measure(ws, hs);
-            }
-            setMeasuredDimension(w, h);
-        }
-
-        @Override
-        protected void onLayout(boolean changed, int l, int t, int r, int b) {
-            int w = r - l;
-            int h = b - t;
-            if (w <= 0 || h <= 0) return;
-            boolean verticalHinge = w >= h;
-            if (verticalHinge) {
-                int halfW = w / 2;
-                if (stationaryLeft) {
-                    stationaryView.layout(0, 0, halfW, h);
-                    movingView.layout(halfW, 0, w, h);
-                } else {
-                    movingView.layout(0, 0, halfW, h);
-                    stationaryView.layout(halfW, 0, w, h);
-                }
-            } else {
-                int halfH = h / 2;
-                if (stationaryLeft) {
-                    stationaryView.layout(0, 0, w, halfH);
-                    movingView.layout(0, halfH, w, h);
-                } else {
-                    movingView.layout(0, 0, w, halfH);
-                    stationaryView.layout(0, halfH, w, h);
-                }
-            }
-            stationaryView.configure(verticalHinge, stationaryLeft);
-            movingView.configure(verticalHinge, !stationaryLeft);
-            creaseView.layout(0, 0, w, h);
-            creaseView.setVerticalHinge(verticalHinge);
-        }
-    }
-
-    /** Draws one half of the dual screenshot flat, filling its view bounds. */
-    private static final class HalfPanelView extends View {
-        private final Bitmap bitmap;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        private final Rect srcRect = new Rect();
-        private final Rect dstRect = new Rect();
-        private boolean configured = false;
-        private boolean verticalHinge;
-        private boolean firstHalf;
-
-        HalfPanelView(Context context, Bitmap bitmap) {
-            super(context);
-            this.bitmap = bitmap;
-            setWillNotDraw(false);
-        }
-
-        void configure(boolean verticalHinge, boolean firstHalf) {
-            if (this.configured && this.verticalHinge == verticalHinge && this.firstHalf == firstHalf) {
-                return;
-            }
-            this.configured = true;
-            this.verticalHinge = verticalHinge;
-            this.firstHalf = firstHalf;
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            if (bitmap == null || bitmap.isRecycled() || !configured) return;
-            int w = getWidth();
-            int h = getHeight();
-            if (w <= 0 || h <= 0) return;
-            int bw = bitmap.getWidth();
-            int bh = bitmap.getHeight();
-            if (verticalHinge) {
-                if (firstHalf) srcRect.set(0, 0, bw / 2, bh);
-                else srcRect.set(bw / 2, 0, bw, bh);
-            } else {
-                if (firstHalf) srcRect.set(0, 0, bw, bh / 2);
-                else srcRect.set(0, bh / 2, bw, bh);
-            }
-            dstRect.set(0, 0, w, h);
-            canvas.drawBitmap(bitmap, srcRect, dstRect, paint);
-        }
-    }
-
-    /** Draws the curling panel rotated around the hinge with GPU blur and fade-out. */
-    private static final class CurlPanelView extends View {
-        private static final float MAX_CURL_DEG = 86f;
-        private static final float MAX_Z_DEPTH = 300f;
-        private final Bitmap bitmap;
-        private final Camera camera = new Camera();
-        private final Matrix matrix = new Matrix();
-        private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        private final Rect srcRect = new Rect();
-        private final Rect dstRect = new Rect();
-        private boolean configured = false;
-        private boolean verticalHinge;
-        private boolean firstHalf;
-        private float inv = 0f;
-        private int appliedRenderBlur = -1;
-
-        CurlPanelView(Context context, Bitmap bitmap) {
-            super(context);
-            this.bitmap = bitmap;
-            camera.setLocation(0f, 0f, -14f);
-            setWillNotDraw(false);
-        }
-
-        void configure(boolean verticalHinge, boolean firstHalf) {
-            if (this.configured && this.verticalHinge == verticalHinge && this.firstHalf == firstHalf) {
-                return;
-            }
-            this.configured = true;
-            this.verticalHinge = verticalHinge;
-            this.firstHalf = firstHalf;
-            invalidate();
-        }
-
-        void setCurl(float inv, int blurPx) {
-            float clamped = clamp01(inv);
-            int effectBlur = Math.round(blurPx * 0.42f);
-            if (effectBlur != appliedRenderBlur) {
-                appliedRenderBlur = effectBlur;
-                if (effectBlur >= 1) {
-                    setRenderEffect(RenderEffect.createBlurEffect(
-                            effectBlur, effectBlur, Shader.TileMode.CLAMP));
-                } else {
-                    setRenderEffect(null);
-                }
-            }
-            if (Math.abs(clamped - this.inv) >= 0.0005f) {
-                this.inv = clamped;
-                invalidate();
-            }
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            if (bitmap == null || bitmap.isRecycled() || !configured) return;
-            int w = getWidth();
-            int h = getHeight();
-            if (w <= 0 || h <= 0) return;
-            float invNow = clamp01(inv);
-            if (invNow <= 0.0005f) {
-                drawFlat(canvas, w, h, 255);
-                return;
-            }
-            int bw = bitmap.getWidth();
-            int bh = bitmap.getHeight();
-            if (verticalHinge) {
-                if (firstHalf) srcRect.set(0, 0, bw / 2, bh);
-                else srcRect.set(bw / 2, 0, bw, bh);
-            } else {
-                if (firstHalf) srcRect.set(0, 0, bw, bh / 2);
-                else srcRect.set(0, bh / 2, bw, bh);
-            }
-            dstRect.set(0, 0, w, h);
-            float tiltDeg = invNow * MAX_CURL_DEG;
-            float zDepth = invNow * MAX_Z_DEPTH;
-            float fade = clamp01((invNow - 0.86f) / 0.14f);
-            int alpha = Math.round(255f * (1f - fade));
-            if (alpha <= 0) return;
-
-            float pivotX;
-            float pivotY;
-            boolean rotateY;
-            float rotation;
-            if (verticalHinge) {
-                pivotX = firstHalf ? w : 0f;
-                pivotY = h * 0.5f;
-                rotateY = true;
-                rotation = firstHalf ? tiltDeg : -tiltDeg;
-            } else {
-                pivotX = w * 0.5f;
-                pivotY = firstHalf ? h : 0f;
-                rotateY = false;
-                rotation = firstHalf ? -tiltDeg : tiltDeg;
-            }
-            camera.save();
-            camera.translate(0f, 0f, zDepth);
-            if (rotateY) camera.rotateY(rotation);
-            else camera.rotateX(rotation);
-            camera.getMatrix(matrix);
-            camera.restore();
-            matrix.preTranslate(-pivotX, -pivotY);
-            matrix.postTranslate(pivotX, pivotY);
-
-            bitmapPaint.setAlpha(alpha);
-            canvas.save();
-            canvas.concat(matrix);
-            canvas.drawBitmap(bitmap, srcRect, dstRect, bitmapPaint);
-            canvas.restore();
-            bitmapPaint.setAlpha(255);
-        }
-
-        private void drawFlat(Canvas canvas, int w, int h, int alpha) {
-            int bw = bitmap.getWidth();
-            int bh = bitmap.getHeight();
-            if (verticalHinge) {
-                if (firstHalf) srcRect.set(0, 0, bw / 2, bh);
-                else srcRect.set(bw / 2, 0, bw, bh);
-            } else {
-                if (firstHalf) srcRect.set(0, 0, bw, bh / 2);
-                else srcRect.set(0, bh / 2, bw, bh);
-            }
-            dstRect.set(0, 0, w, h);
-            bitmapPaint.setAlpha(alpha);
-            canvas.drawBitmap(bitmap, srcRect, dstRect, bitmapPaint);
-            bitmapPaint.setAlpha(255);
-        }
-    }
-
-    /** Soft dark hinge crease shadow proportional to curl intensity. */
-    private static final class CreaseOverlayView extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final class SinglePanelVeilView extends View {
+        private final int hingeEdge;
+        private final Paint gradientPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint creasePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private float intensity = 0f;
-        private boolean verticalHinge = true;
 
-        CreaseOverlayView(Context context) {
+        SinglePanelVeilView(Context context, int hingeEdge) {
             super(context);
+            this.hingeEdge = hingeEdge;
             setWillNotDraw(false);
         }
 
-        void setVerticalHinge(boolean verticalHinge) {
-            if (this.verticalHinge != verticalHinge) {
-                this.verticalHinge = verticalHinge;
-                invalidate();
-            }
-        }
-
-        void setIntensity(float inv) {
+        void setVeilIntensity(float inv) {
             float clamped = clamp01(inv);
             if (Math.abs(clamped - intensity) < 0.0005f) return;
             intensity = clamped;
@@ -2176,25 +1822,142 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             int w = getWidth();
             int h = getHeight();
             if (w <= 0 || h <= 0 || intensity <= 0.001f) return;
-            int peakAlpha = Math.round(150f * intensity);
-            float span = 0.012f + 0.05f * intensity;
-            int clear = Color.argb(0, 0, 0, 0);
-            int dark = Color.argb(peakAlpha, 0, 0, 0);
-            int[] colors = new int[]{clear, dark, clear};
-            float[] stops = new float[]{0.5f - span, 0.5f, 0.5f + span};
-            paint.setShader(verticalHinge
+            float inv = intensity;
+            boolean vertical = hingeEdge == HINGE_EDGE_LEFT || hingeEdge == HINGE_EDGE_RIGHT;
+            // Local counterpart of the standard opening's FLAG_DIM_BEHIND dim (inv^2.5 * 0.48),
+            // painted only over the moving panel.
+            int dimAlpha = Math.round(255f * (float) Math.pow(inv, 2.5) * 0.48f);
+            if (dimAlpha > 0) {
+                gradientPaint.setShader(null);
+                gradientPaint.setColor(Color.argb(dimAlpha, 0, 0, 0));
+                canvas.drawRect(0f, 0f, w, h, gradientPaint);
+            }
+            int hingeAlpha = Math.round(255f * (float) Math.pow(inv, 1.15));
+            int midAlpha = Math.round(255f * (float) Math.pow(inv, 1.85));
+            int edgeAlpha = Math.round(255f * (float) Math.pow(inv, 3.0));
+            float spread = 0.08f + 0.40f * (float) Math.pow(inv, 0.85);
+            float midStop = Math.min(0.96f, 2f * spread);
+            int hingeColor = Color.argb(hingeAlpha, 0, 0, 0);
+            int midColor = Color.argb(midAlpha, 2, 3, 5);
+            int edgeColor = Color.argb(edgeAlpha, 0, 0, 0);
+            boolean hingeAtStart = hingeEdge == HINGE_EDGE_LEFT || hingeEdge == HINGE_EDGE_TOP;
+            int[] colors = hingeAtStart
+                    ? new int[]{hingeColor, midColor, edgeColor}
+                    : new int[]{edgeColor, midColor, hingeColor};
+            float[] stops = hingeAtStart
+                    ? new float[]{0f, midStop, 1f}
+                    : new float[]{0f, 1f - midStop, 1f};
+            gradientPaint.setShader(vertical
                     ? new LinearGradient(0f, 0f, w, 0f, colors, stops, Shader.TileMode.CLAMP)
                     : new LinearGradient(0f, 0f, 0f, h, colors, stops, Shader.TileMode.CLAMP));
-            canvas.drawRect(0f, 0f, w, h, paint);
+            canvas.drawRect(0f, 0f, w, h, gradientPaint);
+
+            float creaseStrength = (float) Math.pow(inv, 0.9) * 0.55f;
+            int creaseAlpha = Math.round(255f * creaseStrength);
+            if (creaseAlpha > 1) {
+                float span = Math.min(1f, 0.08f + 0.44f * inv);
+                int clear = Color.argb(0, 0, 0, 0);
+                int dark = Color.argb(creaseAlpha, 0, 0, 0);
+                int[] cc = hingeAtStart ? new int[]{dark, clear} : new int[]{clear, dark};
+                float[] cs = hingeAtStart
+                        ? new float[]{0f, span}
+                        : new float[]{1f - span, 1f};
+                creasePaint.setShader(vertical
+                        ? new LinearGradient(0f, 0f, w, 0f, cc, cs, Shader.TileMode.CLAMP)
+                        : new LinearGradient(0f, 0f, 0f, h, cc, cs, Shader.TileMode.CLAMP));
+                canvas.drawRect(0f, 0f, w, h, creasePaint);
+            }
         }
     }
 
-    /** Lightweight translucent window covering the curling panel (or the whole screen) in black. */
+    /**
+     * Adapted single-panel half of the standard opening blurred 3D WakeFrameView: the black
+     * book-fold border drawn on the curling panel, pinched toward its hinge edge.
+     */
+    private static final class SinglePanelFrameView extends View {
+        private final int hingeEdge;
+        private final Paint framePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path framePath = new Path();
+        private float intensity = 0f;
+        private int appliedRenderBlur = -1;
+
+        SinglePanelFrameView(Context context, int hingeEdge) {
+            super(context);
+            this.hingeEdge = hingeEdge;
+            setWillNotDraw(false);
+            framePaint.setColor(Color.BLACK);
+            framePaint.setStyle(Paint.Style.FILL);
+        }
+
+        void setDepthAndBlur(float inv, int blurPx) {
+            float clamped = clamp01(inv);
+            int effectBlur = clamped <= 0.001f ? 0 : Math.max(18, Math.round(blurPx * 0.42f));
+            if (effectBlur != appliedRenderBlur) {
+                appliedRenderBlur = effectBlur;
+                if (effectBlur >= 1) {
+                    setRenderEffect(RenderEffect.createBlurEffect(
+                            effectBlur, effectBlur, Shader.TileMode.CLAMP));
+                } else {
+                    setRenderEffect(null);
+                }
+            }
+            if (Math.abs(clamped - intensity) >= 0.0005f) {
+                intensity = clamped;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0 || intensity <= 0.001f) return;
+            float depth = (float) Math.pow(intensity, 1.35);
+            boolean vertical = hingeEdge == HINGE_EDGE_LEFT || hingeEdge == HINGE_EDGE_RIGHT;
+            float outerInsetX = w * (vertical ? 0.18f : 0.09f) * depth;
+            float outerInsetY = h * (vertical ? 0.11f : 0.22f) * depth;
+            float hingeInsetY = h * 0.04f * depth;
+            float hingeInsetX = w * 0.04f * depth;
+            framePath.reset();
+            framePath.setFillType(Path.FillType.EVEN_ODD);
+            framePath.addRect(0f, 0f, w, h, Path.Direction.CW);
+            switch (hingeEdge) {
+                case HINGE_EDGE_LEFT:
+                    framePath.moveTo(0f, hingeInsetY);
+                    framePath.lineTo(w - outerInsetX, outerInsetY);
+                    framePath.lineTo(w - outerInsetX, h - outerInsetY);
+                    framePath.lineTo(0f, h - hingeInsetY);
+                    framePath.close();
+                    break;
+                case HINGE_EDGE_RIGHT:
+                    framePath.moveTo(w, hingeInsetY);
+                    framePath.lineTo(outerInsetX, outerInsetY);
+                    framePath.lineTo(outerInsetX, h - outerInsetY);
+                    framePath.lineTo(w, h - hingeInsetY);
+                    framePath.close();
+                    break;
+                case HINGE_EDGE_TOP:
+                    framePath.moveTo(hingeInsetX, 0f);
+                    framePath.lineTo(w - hingeInsetX, 0f);
+                    framePath.lineTo(w - outerInsetX, h - outerInsetY);
+                    framePath.lineTo(outerInsetX, h - outerInsetY);
+                    framePath.close();
+                    break;
+                default:
+                    framePath.moveTo(outerInsetX, outerInsetY);
+                    framePath.lineTo(w - outerInsetX, outerInsetY);
+                    framePath.lineTo(w - hingeInsetX, h);
+                    framePath.lineTo(hingeInsetX, h);
+                    framePath.close();
+                    break;
+            }
+            canvas.drawPath(framePath, framePaint);
+        }
+    }
+
+    /** Full-screen black cover used while revealing the single-panel UI after a switch. */
     private static final class CurtainView extends View {
         private final Paint paint = new Paint();
-        private boolean coverAll = false;
-        private boolean stationaryLeft = true;
-        private float halfIntensity = 0f;
         private float coverAlpha = 0f;
 
         CurtainView(Context context) {
@@ -2202,52 +1965,20 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             setWillNotDraw(false);
         }
 
-        void setMode(boolean coverAll, boolean stationaryLeft) {
-            if (this.coverAll != coverAll || this.stationaryLeft != stationaryLeft) {
-                this.coverAll = coverAll;
-                this.stationaryLeft = stationaryLeft;
-                invalidate();
-            }
-        }
-
-        void setHalfIntensity(float intensity) {
-            float clamped = clamp01(intensity);
-            if (Math.abs(clamped - halfIntensity) < 0.0005f) return;
-            halfIntensity = clamped;
-            if (!coverAll) invalidate();
-        }
-
         void setCoverAllAlpha(float alpha) {
             float clamped = clamp01(alpha);
             if (Math.abs(clamped - coverAlpha) < 0.0005f) return;
             coverAlpha = clamped;
-            if (coverAll) invalidate();
+            invalidate();
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             int w = getWidth();
             int h = getHeight();
-            if (w <= 0 || h <= 0) return;
-            if (coverAll) {
-                if (coverAlpha <= 0.001f) return;
-                paint.setColor(Color.argb(Math.round(255f * coverAlpha), 0, 0, 0));
-                canvas.drawRect(0f, 0f, w, h, paint);
-                return;
-            }
-            if (halfIntensity <= 0.001f) return;
-            int alpha = Math.round(255f * halfIntensity);
-            paint.setColor(Color.argb(alpha, 0, 0, 0));
-            boolean verticalHinge = w >= h;
-            if (verticalHinge) {
-                int halfW = w / 2;
-                if (stationaryLeft) canvas.drawRect(halfW, 0f, w, h, paint);
-                else canvas.drawRect(0f, 0f, halfW, h, paint);
-            } else {
-                int halfH = h / 2;
-                if (stationaryLeft) canvas.drawRect(0f, halfH, w, h, paint);
-                else canvas.drawRect(0f, 0f, w, halfH, paint);
-            }
+            if (w <= 0 || h <= 0 || coverAlpha <= 0.001f) return;
+            paint.setColor(Color.argb(Math.round(255f * coverAlpha), 0, 0, 0));
+            canvas.drawRect(0f, 0f, w, h, paint);
         }
     }
 

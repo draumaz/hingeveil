@@ -28,11 +28,13 @@ import android.widget.Toast;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import rikka.shizuku.Shizuku;
 
 public final class MainActivity extends Activity implements SensorEventListener {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean shizukuSetupRunning = new AtomicBoolean(false);
     private final Shizuku.OnBinderReceivedListener shizukuReceivedListener = () -> runOnUiThread(this::refreshStatus);
     private final Shizuku.OnBinderDeadListener shizukuDeadListener = () -> runOnUiThread(this::refreshStatus);
     private final Shizuku.OnRequestPermissionResultListener shizukuPermListener = (requestCode, grantResult) -> {
@@ -52,6 +54,7 @@ public final class MainActivity extends Activity implements SensorEventListener 
     private SensorManager sensorManager;
     private Sensor hingeSensor;
     private VeilOverlayController fallbackDemoController;
+    private Button shizukuButton;
 
     private TextView statusText;
     private TextView angleText;
@@ -240,9 +243,9 @@ public final class MainActivity extends Activity implements SensorEventListener 
         root.addView(controlCard, cardParams());
 
         // Action buttons
-        Button shizukuBtn = makeButton("Setup with Shizuku (Auto-Enable Service)", 0xFF5E5CE6);
-        shizukuBtn.setOnClickListener(v -> runShizukuSetup());
-        root.addView(shizukuBtn, buttonParams());
+        shizukuButton = makeButton("Setup with Shizuku (Auto-Enable Service)", 0xFF5E5CE6);
+        shizukuButton.setOnClickListener(v -> runShizukuSetup());
+        root.addView(shizukuButton, buttonParams());
 
         Button rootBtn = makeButton("Setup with Root (su)", 0xFF2E6CE6);
         rootBtn.setOnClickListener(v -> runRootSetup());
@@ -288,10 +291,21 @@ public final class MainActivity extends Activity implements SensorEventListener 
     }
 
     private void executeShizukuSetup() {
+        if (!shizukuSetupRunning.compareAndSet(false, true)) {
+            Toast.makeText(this, "Shizuku setup already running…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (shizukuButton != null) {
+            shizukuButton.setEnabled(false);
+        }
         Toast.makeText(this, "Running Shizuku setup…", Toast.LENGTH_SHORT).show();
         executor.execute(() -> {
             RootHelper.Result res = ShizukuHelper.setupWithShizuku(this);
+            shizukuSetupRunning.set(false);
             runOnUiThread(() -> {
+                if (shizukuButton != null) {
+                    shizukuButton.setEnabled(true);
+                }
                 Toast.makeText(this, res.message, Toast.LENGTH_LONG).show();
                 refreshStatus();
             });

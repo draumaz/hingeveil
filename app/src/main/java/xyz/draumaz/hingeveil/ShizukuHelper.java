@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.os.IBinder;
+import android.util.Log;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +50,7 @@ public final class ShizukuHelper {
      * Must be called off the main thread.
      */
     public static RootHelper.Result setupWithShizuku(Context context) {
+        Log.d("HingeVeilShizuku", "setupWithShizuku starting");
         if (!isAvailable()) {
             return new RootHelper.Result(false, "Shizuku is not running");
         }
@@ -93,9 +95,12 @@ public final class ShizukuHelper {
         };
 
         try {
+            Log.d("HingeVeilShizuku", "binding ShellUserService");
             Shizuku.bindUserService(args, connection);
-            latch.await(10, TimeUnit.SECONDS);
+            boolean done = latch.await(10, TimeUnit.SECONDS);
+            Log.d("HingeVeilShizuku", "bind result done=" + done + " msg=" + resultRef.get().message);
         } catch (Throwable t) {
+            Log.w("HingeVeilShizuku", "setup threw", t);
             return new RootHelper.Result(false, "Shizuku bind failed: " + t.getMessage());
         } finally {
             try {

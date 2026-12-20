@@ -31,7 +31,7 @@ import android.view.Gravity;
 
 /**
  * Fullscreen black + hardware Gaussian blur + 3D receding-into-space perspective veil
- * synchronized to the Surface Duo hinge across 5° <-> 160° (both opening and closing).
+ * synchronized to the Surface Duo hinge across 5° <-> 165° (both opening and closing).
  */
 public final class VeilOverlayController implements Choreographer.FrameCallback {
     private static final String TAG = "HingeVeil";
@@ -60,10 +60,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private static final int POWER_OPEN_DISPLAY_TIMEOUT_MS = 1400;
 
     private static final float START_ANGLE_DEG = 5f;
-    private static final float END_ANGLE_DEG = 160f;
-    private static final float COMPLETE_ANGLE_DEG = 157f;
-    private static final float SKIP_IF_ALREADY_OPEN_DEG = 155f;
-    private static final float CLOSE_TRIGGER_ANGLE_DEG = 160f;
+    private static final float END_ANGLE_DEG = 165f;
+    private static final float COMPLETE_ANGLE_DEG = 162f;
+    private static final float SKIP_IF_ALREADY_OPEN_DEG = 160f;
+    private static final float CLOSE_TRIGGER_ANGLE_DEG = 165f;
     private static final float CLOSE_ARM_DROP_DEG = 4f;
     private static final float NEAR_CLOSED_HOLD_DEG = 12f;
     private static final float MOTION_THRESHOLD_DEG = 0.5f;
@@ -201,7 +201,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private float hingeSampleIntervalMs = HINGE_DEFAULT_INTERVAL_MS;
     private float hingePredictedAngle = -1f;
 
-    // Tracks downward closing motion while IDLE so folding 160° -> 0° engages the reverse 3D veil.
+    // Tracks downward closing motion while IDLE so folding 165° -> 0° engages the reverse 3D veil.
     private float idleAnchorAngle = -1f;
     private long idleAnchorTimeMs = 0L;
 
@@ -770,9 +770,9 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     /**
-     * The hinge HAL samples sparsely (~150-250 ms) while folding quickly, so a hard 160°
+     * The hinge HAL samples sparsely (~150-250 ms) while folding quickly, so a hard 165°
      * threshold on raw samples can first be seen at 145°. Extrapolate the in-flight fold at
-     * 16 ms intervals while IDLE and fire the close animation right as it crosses 160°.
+     * 16 ms intervals while IDLE and fire the close animation right as it crosses 165°.
      */
     private void scheduleIdleClosePrediction() {
         if (!prefs.isEnabled() || !isInteractive()) return;

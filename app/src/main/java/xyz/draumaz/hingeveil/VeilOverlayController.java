@@ -1532,25 +1532,17 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         int frameBlurPx = Math.round(prefs.getMaxBlurPx() * (float) Math.pow(inv, 2.1));
         int openBlurPx = Math.round(prefs.getMaxBlurPx() * 1.35f * (float) Math.pow(inv, 1.75));
         if (state == State.FOLD_CURL || state == State.UNCURL) {
-            // Match the standard opening live floor; dimming is applied locally in the veil
-            // view so the stationary panel stays untouched (FLAG_DIM_BEHIND dims full screen).
             openBlurPx = Math.max(1, openBlurPx);
         }
         if (singleFrameView != null) {
             singleFrameView.setDepthAndBlur(inv, frameBlurPx);
         }
         if (singleVeilView != null) {
+            // Same live blur strength as the standard open/close veil (RenderEffect scale 0.42),
+            // applied as a backdrop effect so only this moved panel is blurred.
+            int backdropBlur = Math.max(0, Math.round(openBlurPx * 0.42f));
+            singleVeilView.setBackdropBlur(backdropBlur);
             singleVeilView.setVeilIntensity(inv);
-        }
-        if (attached && rootContainer != null && layoutParams != null
-                && openBlurPx != lastAppliedBlurPx) {
-            lastAppliedBlurPx = openBlurPx;
-            layoutParams.setBlurBehindRadius(openBlurPx);
-            try {
-                windowManager.updateViewLayout(rootContainer, layoutParams);
-            } catch (Exception e) {
-                Log.w(TAG, "single-panel updateViewLayout failed", e);
-            }
         }
     }
 
@@ -1604,8 +1596,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                | WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 panelW, panelH, x, y, windowType, flags, PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.LEFT;
@@ -1856,11 +1847,42 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         private final Paint gradientPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint creasePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private float intensity = 0f;
+        private int appliedBackdropBlur = -1;
 
         SinglePanelVeilView(Context context, int hingeEdge) {
             super(context);
             this.hingeEdge = hingeEdge;
             setWillNotDraw(false);
+        }
+
+        private static final java.lang.reflect.Method SET_BACKDROP_RENDER_EFFECT;
+
+        static {
+            java.lang.reflect.Method m = null;
+            try {
+                m = View.class.getMethod("setBackdropRenderEffect", RenderEffect.class);
+            } catch (Throwable t) {
+                Log.w(TAG, "setBackdropRenderEffect unavailable", t);
+            }
+            SET_BACKDROP_RENDER_EFFECT = m;
+        }
+
+        void setBackdropBlur(int blurPx) {
+            int radius = Math.max(0, blurPx);
+            if (radius == appliedBackdropBlur) return;
+            appliedBackdropBlur = radius;
+            java.lang.reflect.Method m = SET_BACKDROP_RENDER_EFFECT;
+            if (m == null) return;
+            try {
+                if (radius >= 1) {
+                    m.invoke(this, RenderEffect.createBlurEffect(
+                            radius, radius, Shader.TileMode.CLAMP));
+                } else {
+                    m.invoke(this, (Object) null);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "backdrop blur invoke failed", t);
+            }
         }
 
         void setVeilIntensity(float inv) {

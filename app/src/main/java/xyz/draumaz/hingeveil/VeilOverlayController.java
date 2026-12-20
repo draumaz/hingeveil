@@ -12,6 +12,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.RenderEffect;
 import android.graphics.Shader;
 import android.hardware.display.DisplayManager;
@@ -23,7 +24,10 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
+import android.view.RoundedRectBlurRegion;
+import android.view.SurfaceView;
 import android.view.View;
+import java.util.Collections;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
@@ -164,6 +168,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private boolean curlDemo = false;
     private boolean uncurlDemo = false;
     private boolean uncurlReverting = false;
+    private int sfBlurRadiusApplied = -1;
+    private int sfBlurWidth = -1;
+    private int sfBlurHeight = -1;
+    private boolean sfBlurLogged = false;
     private long curlDemoStartMs = 0L;
     private long panelRevealStartMs = 0L;
     private final Runnable idleClosePredictor = this::runIdleClosePredictor;
@@ -176,6 +184,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private HingeVeilView veilView;
     private SinglePanelFrameView singleFrameView;
     private SinglePanelVeilView singleVeilView;
+    private SurfaceView blurSurfaceView;
     private WindowManager.LayoutParams layoutParams;
     private boolean attached = false;
     private Bitmap capturedBitmap;
@@ -1538,18 +1547,45 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             singleFrameView.setDepthAndBlur(inv, frameBlurPx);
         }
         if (singleVeilView != null) {
-            // Same live blur strength as the standard open/close veil (RenderEffect scale 0.42),
-            // applied as a backdrop effect so only this moved panel is blurred.
-            int backdropBlur = Math.max(0, Math.round(openBlurPx * 0.42f));
-            singleVeilView.setBackdropBlur(backdropBlur);
             singleVeilView.setVeilIntensity(inv);
+        }
+        // Same SurfaceFlinger blur radius as the standard open/close window blur, applied as
+        // a blur region on our half-display window surface so only the moved panel blurs.
+        applySinglePanelSfBlur(openBlurPx);
+    }
+
+    private void applySinglePanelSfBlur(int blurRadius) {
+        if (blurSurfaceView == null || singleVeilView == null) return;
+        int w = singleVeilView.getWidth();
+        int h = singleVeilView.getHeight();
+        if (w <= 0 || h <= 0) return;
+        if (blurRadius == sfBlurRadiusApplied && w == sfBlurWidth && h == sfBlurHeight) return;
+        if (w == sfBlurWidth && h == sfBlurHeight && sfBlurRadiusApplied >= 1) {
+            int step = Math.max(1, sfBlurRadiusApplied / 16);
+            if (Math.abs(blurRadius - sfBlurRadiusApplied) < step) return;
+        }
+        java.util.List<android.view.BlurRegion> regions = null;
+        if (blurRadius >= 1) {
+            RoundedRectBlurRegion region = new RoundedRectBlurRegion(
+                    new RectF(0f, 0f, w, h), new float[8], 1.0f, (float) blurRadius);
+            regions = Collections.singletonList(region);
+        }
+        try {
+            blurSurfaceView.setBlurRegions(regions);
+            sfBlurRadiusApplied = blurRadius;
+            sfBlurWidth = w;
+            sfBlurHeight = h;
+            if (!sfBlurLogged) {
+                sfBlurLogged = true;
+                Log.d(TAG, "Single-panel SF blur region active (radius=" + blurRadius
+                        + ", panel=" + w + "x" + h + ")");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Single-panel SF blur region update failed", t);
+            sfBlurRadiusApplied = -1;
         }
     }
 
-    /**
-     * Attaches the standard opening veil (live blur/dim + blurred 3D wake frame + hinge
-     * gradient/crease) sized and positioned over only the moving second panel.
-     */
     private void attachSinglePanelOverlay(int stationarySide) {
         removeMainOverlay();
         if (windowManager == null) return;
@@ -1585,8 +1621,17 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             y = movingFirst ? 0 : panelH;
             hingeEdge = movingFirst ? HINGE_EDGE_BOTTOM : HINGE_EDGE_TOP;
         }
+        sfBlurRadiusApplied = -1;
+        sfBlurWidth = -1;
+        sfBlurHeight = -1;
+        sfBlurLogged = false;
         FrameLayout container = new FrameLayout(context);
         container.setBackgroundColor(Color.TRANSPARENT);
+        SurfaceView blurView = new SurfaceView(context);
+        blurView.setBackgroundColor(Color.TRANSPARENT);
+        blurView.getHolder().setFormat(PixelFormat.TRANSLUCENT);
+        container.addView(blurView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         SinglePanelFrameView frame = new SinglePanelFrameView(context, hingeEdge);
         SinglePanelVeilView veil = new SinglePanelVeilView(context, hingeEdge);
         container.addView(frame, new FrameLayout.LayoutParams(
@@ -1628,6 +1673,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             rootContainer = container;
             singleFrameView = frame;
             singleVeilView = veil;
+            blurSurfaceView = blurView;
             layoutParams = lp;
             capturedBitmap = null;
             lastAppliedBlurPx = -1;
@@ -1828,6 +1874,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         veilView = null;
         singleFrameView = null;
         singleVeilView = null;
+        blurSurfaceView = null;
+        sfBlurRadiusApplied = -1;
+        sfBlurWidth = -1;
+        sfBlurHeight = -1;
         layoutParams = null;
         attached = false;
     }
@@ -1850,42 +1900,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         private final Paint gradientPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint creasePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private float intensity = 0f;
-        private int appliedBackdropBlur = -1;
 
         SinglePanelVeilView(Context context, int hingeEdge) {
             super(context);
             this.hingeEdge = hingeEdge;
             setWillNotDraw(false);
-        }
-
-        private static final java.lang.reflect.Method SET_BACKDROP_RENDER_EFFECT;
-
-        static {
-            java.lang.reflect.Method m = null;
-            try {
-                m = View.class.getMethod("setBackdropRenderEffect", RenderEffect.class);
-            } catch (Throwable t) {
-                Log.w(TAG, "setBackdropRenderEffect unavailable", t);
-            }
-            SET_BACKDROP_RENDER_EFFECT = m;
-        }
-
-        void setBackdropBlur(int blurPx) {
-            int radius = Math.max(0, blurPx);
-            if (radius == appliedBackdropBlur) return;
-            appliedBackdropBlur = radius;
-            java.lang.reflect.Method m = SET_BACKDROP_RENDER_EFFECT;
-            if (m == null) return;
-            try {
-                if (radius >= 1) {
-                    m.invoke(this, RenderEffect.createBlurEffect(
-                            radius, radius, Shader.TileMode.CLAMP));
-                } else {
-                    m.invoke(this, (Object) null);
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "backdrop blur invoke failed", t);
-            }
         }
 
         void setVeilIntensity(float inv) {

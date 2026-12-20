@@ -1593,12 +1593,15 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         container.addView(veil, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // Touchable only within the moved panel (NOT_TOUCH_MODAL lets the stationary panel
+        // keep receiving touches); consume all touches so the curling panel is input-blocked.
         int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 panelW, panelH, x, y, windowType, flags, PixelFormat.TRANSLUCENT);
+        container.setOnTouchListener((v, event) -> true);
         lp.gravity = Gravity.TOP | Gravity.LEFT;
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         lp.setTitle("HingeVeilSinglePanel");

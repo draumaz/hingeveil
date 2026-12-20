@@ -91,8 +91,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     // second panel is gone; the system then switches to the single-panel composition.
     private static final float CURL_START_ANGLE_DEG = 180f;
     private static final float CURL_END_ANGLE_DEG = 300f;
-    private static final float CURL_TRIGGER_ANGLE_DEG = 192f;
-    private static final float CURL_EXIT_ANGLE_DEG = 188f;
+    private static final float CURL_TRIGGER_ANGLE_DEG = 180f;
+    private static final float CURL_EXIT_ANGLE_DEG = 180.5f;
+    // Arm the curl-back trigger on a real folding-back velocity so flat-rest jitter at 180°
+    // cannot start the animation.
+    private static final float CURL_TRIGGER_MIN_VELOCITY_DEG_PER_MS = 0.008f;
     private static final long CURL_IDLE_REVERT_MS = 2000L;
     private static final int UNCURL_DURATION_MS = 460;
     private static final int PANEL_REVEAL_DURATION_MS = 380;
@@ -569,7 +572,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         if (!prefs.isEnabled() || !isInteractive()) return false;
         if (!isDualDisplayNow()) return false;
         if (angleDeg <= CURL_TRIGGER_ANGLE_DEG) return false;
-        if (hingeVelocityDegPerMs <= HINGE_MIN_VELOCITY_DEG_PER_MS) return false;
+        if (hingeVelocityDegPerMs <= CURL_TRIGGER_MIN_VELOCITY_DEG_PER_MS) return false;
         startFoldBackCurl();
         return true;
     }

@@ -8,8 +8,8 @@ Standalone prototype Android app (`xyz.draumaz.hingeveil`) for the **Surface Duo
   - Attaches immediately on `ACTION_SCREEN_ON` (when waking from closed, `< 175°`) using `TYPE_ACCESSIBILITY_OVERLAY` (renders above Keyguard/lockscreen, status bar, nav bar, and apps).
   - Combines live SurfaceFlinger `KawaseDualFilterV2` Gaussian blur (`FLAG_BLUR_BEHIND` + `FLAG_DIM_BEHIND`, `1.35× maxBlurPx * inv^1.75`, `SMOOTHING_RATE = 8.5f`) with a GPU-blurred 3D book-fold perspective frame (`WakeFrameView`, `RenderEffect.createBlurEffect`) and directional dark hinge-emanating gradient (`HingeVeilView`).
 - **Closing (`180° → 0°`) & Test Demo**:
-  - Detects active closing below `180°` (`≥ 4°` drop within `500 ms`, ignoring folded-back `180°–360°`).
-  - Captures the live display via `AccessibilityService.takeScreenshot()`, splits along the center hinge, and renders both halves in **true 3D perspective** (`DepthSceneView` via `android.graphics.Camera`: Z-depth recession into black space + symmetric `±24°` book-fold rotation around the hinge) with GPU `RenderEffect.createBlurEffect` + dark hinge crease shadow.
+  - Detects active closing below `180°` (`≥ 4°` drop within `500 ms`, ignoring folded-back `180°–360°`) using hysteresis (effective 176°, 60 ms confirmation).
+  - Reverses the same live opening visuals (no screenshot / 3D `DepthSceneView`): `FLAG_DIM_BEHIND` + `FLAG_BLUR_BEHIND` live blur, `WakeFrameView` blurred book-fold border and `HingeVeilView` hinge gradient/crease, driven by predicted hinge angle.
   - Holds dark near closed (`≤ 12°`) until `ACTION_SCREEN_OFF`; stopping mid-close (`600 ms`) or reopening smoothly swings back to clear.
 - **Power Button (`root` / `Shizuku`)**:
   - **Screen off**: a tiny evdev helper (`app/src/main/cpp/hvkeyd.c`, prebuilt `app/src/main/assets/hvkeyd`) `EVIOCGRAB`s the `KEY_POWER` input node while interactive, so a short power press plays the same 3D `DepthSceneView` fold-to-black (~420 ms), then injects `KEYCODE_SLEEP`. Volume keys are forwarded, long-press replays the power menu, Power+Vol-Down replays screenshot, and a double press aborts the fold and replays a double-tap.

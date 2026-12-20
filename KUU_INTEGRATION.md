@@ -28,8 +28,8 @@ Port `VeilOverlayController.java` (including `DepthSceneView`, `WakeFrameView`, 
   - `WakeFrameView`: 3D perspective book-fold black border blurred with GPU `RenderEffect.createBlurEffect(max(18, blurPx * 0.42f))` (eliminates sharp vector edges and matches closing softness).
   - `HingeVeilView`: symmetric 5-stop dark gradient (`edgeAlpha = inv^3.0`, `midAlpha = inv^1.85`, `hingeAlpha = inv^1.15`, `spread = 0.08 + 0.40 * inv^0.85`, `rgb(0,0,0)` / `rgb(2,3,5)`) + pure-black hinge crease shadow (`creaseAlpha = inv^0.9 * 0.55`, span `0.04 + 0.22 * inv`), auto vertical in landscape and horizontal in portrait.
 - **Closing visual layers (`180° → 0°`)**:
-  - `DepthSceneView` over pure `Color.BLACK` void: captures live display, splits along hinge, applies `android.graphics.Camera` (`setLocation(0, 0, -14f)`, `zDepth = inv^1.25 * 460f`, `±24°` symmetric `rotateY`/`rotateX` pivoted at center hinge) + GPU `RenderEffect.createBlurEffect(blurPx * 0.42f)`.
-  - `HingeVeilView` dark gradient + crease shadow layered on top.
+  - Reversed live opening visuals (no screenshot / 3D `DepthSceneView`): live `FLAG_DIM_BEHIND` + `FLAG_BLUR_BEHIND`, `WakeFrameView` blurred book-fold border and `HingeVeilView` gradient/crease, driven by predicted hinge angle with 60 ms close hysteresis (`CLOSE_TRIGGER_ANGLE_DEG = 180`, `CLOSE_HYSTERESIS_DEG = 4`).
+  - `DepthSceneView` 3D perspective remains for the power-button screen off/on animations and the demo preview only.
 
 ### Standalone Power-Button Takeover (reference for porting)
 

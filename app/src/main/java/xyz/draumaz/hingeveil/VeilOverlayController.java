@@ -1213,38 +1213,28 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         mainHandler.removeCallbacks(idleClosePredictor);
         idleClosePredictorScheduled = false;
         closeHysteresisSinceElapsedMs = 0L;
-        dismissImmediately();
-        if (screenshotProvider != null) {
-            state = State.CAPTURING_FOR_CLOSE;
-            capturingForPowerClose = false;
-            firstWakeAngle = currentAngle;
-            lastMotionAngle = currentAngle;
-            lastMotionTimeMs = nowMs;
-            targetProgress = angleToProgress(currentAngle);
-            screenshotProvider.capture(bmp -> mainHandler.post(() -> {
-                if (state != State.CAPTURING_FOR_CLOSE || capturingForPowerClose) {
-                    if (bmp != null) bmp.recycle();
-                    return;
-                }
-                float angleNow = latestAngleDeg >= 0f ? latestAngleDeg : currentAngle;
-                attachClosingOverlay(angleNow, SystemClock.uptimeMillis(), bmp);
-            }));
-        } else {
-            attachClosingOverlay(currentAngle, nowMs, null);
-        }
+        attachClosingOverlay(currentAngle, nowMs);
     }
 
-    private void attachClosingOverlay(float currentAngle, long nowMs, Bitmap bmp) {
-        attachOverlay(1, 0.005f, bmp);
+    /**
+     * Hinge closing uses the same live dark-glass opening visuals in reverse (live
+     * FLAG_BLUR_BEHIND/FLAG_DIM_BEHIND, WakeFrameView and HingeVeilView) instead of a
+     * screenshot / DepthSceneView 3D fold, so closing mirrors opening.
+     */
+    private void attachClosingOverlay(float currentAngle, long nowMs) {
+        dismissImmediately();
+        float initialProgress = angleToProgress(currentAngle);
+        float inv = 1f - clamp01(initialProgress);
+        int initBlur = Math.max(1, Math.round(prefs.getMaxBlurPx() * (float) Math.pow(inv, 2.1)));
+        float initDim = Math.max(0.005f, (float) Math.pow(inv, 2.6) * 0.45f);
+        attachOverlay(initBlur, initDim, null);
         if (!attached) {
-            if (bmp != null) bmp.recycle();
             state = State.IDLE;
             return;
         }
-
         state = State.TRACKING;
-        displayProgress = 1f;
-        targetProgress = angleToProgress(currentAngle);
+        displayProgress = initialProgress;
+        targetProgress = initialProgress;
         startTimeMs = nowMs;
         lastMotionTimeMs = nowMs;
         firstWakeAngle = currentAngle;
@@ -1252,11 +1242,12 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         receivedSampleSinceWake = true;
         hasSeenMotion = true;
         closingSession = true;
+        previewPowerClose = false;
         lastFrameNanos = 0L;
-
         applyVisuals(displayProgress, true);
         Choreographer.getInstance().postFrameCallback(this);
-        Log.d(TAG, "Veil attached for CLOSE at " + currentAngle + "° (3dBitmap=" + (bmp != null) + ")");
+        Log.d(TAG, String.format(java.util.Locale.US,
+                "Veil attached for CLOSE at %.2f° (live, non-3D)", currentAngle));
     }
 
     private void startFinishing(long nowMs) {

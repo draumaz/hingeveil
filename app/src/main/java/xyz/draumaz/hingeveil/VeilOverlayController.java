@@ -214,7 +214,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private CurtainView curtainView;
     private WindowManager.LayoutParams curtainLayoutParams;
     private boolean curtainAttached = false;
+    private Bitmap curtainSnapshot;
     private Bitmap wakeSceneBitmap;
+    private boolean singlePanelVerticalHinge = true;
+    private boolean singlePanelMovingFirst = false;
 
     private State state = State.IDLE;
     private float targetProgress = 0f;
@@ -796,6 +799,23 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         });
     }
 
+    /**
+     * Once the moving panel is nearly fully curled (angle >= ~297°) freeze the stationary panel
+     * with its pre-curl screenshot before the display composition switches to single panel.
+     * The still-live dual-screen UI can then resize/reflow underneath this cover invisibly.
+     */
+    private void maybeAttachStationaryRevealCover() {
+        if (state != State.FOLD_CURL || curlDemo || curlReverting || curtainAttached) return;
+        if (targetProgress > 0.05f) return;
+        Bitmap snapshot = curlCapturedBitmap;
+        if (snapshot == null || snapshot.isRecycled()) return;
+        singlePanelMovingFirst = isMovingPanelFirstOnScreen(curlStationarySide,
+                snapshot.getWidth() >= snapshot.getHeight());
+        singlePanelVerticalHinge = snapshot.getWidth() >= snapshot.getHeight();
+        showStationaryCurtain(1f, snapshot, curlStationarySide,
+                singlePanelMovingFirst, singlePanelVerticalHinge);
+    }
+
     private void finishFoldCurl(boolean reveal) {
         curlReverting = false;
         curlDemo = false;
@@ -810,23 +830,41 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private void onSwitchedToSingle() {
         curlReverting = false;
         curlDemo = false;
-        hideCurtain();
-        dismissImmediately();
+        // Cover the stationary panel with the pre-switch screenshot BEFORE removing the curl
+        // overlay / allowing the single-panel reflow to show. This prevents both the brief
+        // black flash (old full-screen black curtain) and visible text-size reflow during the
+        // display resize.
+        if (!prefs.isEnabled()) {
+            dismissImmediately();
+            return;
+        }
+        if (!curtainAttached) {
+            showStationaryCurtain(1f, curlCapturedBitmap, curlStationarySide,
+                    singlePanelMovingFirst, singlePanelVerticalHinge);
+        }
+        // Reset curl state and remove the moving-panel overlay, but keep the snapshot curtain.
+        dismissForPanelReveal();
         startPanelReveal();
     }
 
-    /** Fade from a full-screen dark cover into the freshly laid out single-panel UI. */
+    /** Cross-fade the pre-switch stationary-panel snapshot into the freshly laid out single UI. */
     private void startPanelReveal() {
-        if (!prefs.isEnabled()) return;
-        hideCurtain();
-        dismissImmediately();
+        if (!prefs.isEnabled()) {
+            dismissImmediately();
+            return;
+        }
         state = State.PANEL_REVEAL;
         displayProgress = 0f;
         targetProgress = 1f;
         panelRevealStartMs = SystemClock.uptimeMillis() + PANEL_REVEAL_HOLD_MS;
         startTimeMs = panelRevealStartMs;
         lastFrameNanos = 0L;
-        showCurtainCoverAll(1f);
+        if (curtainAttached) {
+            curtainView.setCoverAllAlpha(1f);
+        } else {
+            showStationaryCurtain(1f, null, curlStationarySide,
+                    singlePanelMovingFirst, singlePanelVerticalHinge);
+        }
         Choreographer.getInstance().postFrameCallback(this);
         Log.d(TAG, "Panel switch -> single; revealing single-screen UI");
     }
@@ -1602,6 +1640,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 displayProgress += (targetProgress - displayProgress) * factor;
                 displayProgress = clamp01(displayProgress);
                 applyCurlVisuals(displayProgress);
+                maybeAttachStationaryRevealCover();
                 if (targetProgress >= 0.999f && displayProgress >= 0.992f) {
                     finishFoldCurl(true);
                     return;
@@ -1849,6 +1888,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
         boolean verticalHinge = fullW >= fullH;
         boolean movingFirst = isMovingPanelFirstOnScreen(stationarySide, verticalHinge);
+        singlePanelVerticalHinge = verticalHinge;
+        singlePanelMovingFirst = movingFirst;
         int panelW;
         int panelH;
         int x;
@@ -1911,8 +1952,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             if ((nw != ow || nh != oh)
                     && (state == State.FOLD_CURL || state == State.UNCURL)
                     && Math.max(nw, nh) < 2200) {
-                // Display shrank to a single panel while curling/uncurling.
-                container.setVisibility(View.INVISIBLE);
+                // Display shrank to a single panel while curling/uncurling. Keep the overlay
+                // visible (do not blank it) until the stationary snapshot curtain replaces it.
                 mainHandler.post(() -> {
                     if (state == State.FOLD_CURL || state == State.UNCURL) {
                         onSwitchedToSingle();
@@ -1943,6 +1984,17 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     private void showCurtainCoverAll(float alpha) {
+        showStationaryCurtain(alpha, null, COMPOSITION_LEFT, false, true);
+    }
+
+    /**
+     * Attach a full-screen cover showing the old stationary panel snapshot (or black when
+     * snapshot is null). While the display is still dual, only the stationary half is drawn
+     * (the moving-panel curl overlay already covers the other half); once the display shrinks to
+     * one panel the same window fills the single panel, hiding its relayout/reflow until reveal.
+     */
+    private void showStationaryCurtain(float alpha, Bitmap snapshot, int stationarySide,
+            boolean movingFirst, boolean verticalHinge) {
         if (windowManager == null) return;
         if (!curtainAttached) {
             FrameLayout c = new FrameLayout(context);
@@ -1973,6 +2025,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 return;
             }
         }
+        if (snapshot != null && !snapshot.isRecycled()) {
+            curtainSnapshot = snapshot;
+            curtainView.setSnapshot(snapshot, stationarySide, movingFirst, verticalHinge);
+        }
         curtainView.setCoverAllAlpha(clamp01(alpha));
     }
 
@@ -1988,6 +2044,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         curtainView = null;
         curtainLayoutParams = null;
         curtainAttached = false;
+        if (curtainSnapshot != null) {
+            if (curlCapturedBitmap == curtainSnapshot) curlCapturedBitmap = null;
+            if (!curtainSnapshot.isRecycled()) curtainSnapshot.recycle();
+            curtainSnapshot = null;
+        }
     }
 
     private void attachOverlay(int initialBlurPx, float initialDim, Bitmap bmp) {
@@ -2088,6 +2149,14 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     private void dismissImmediately() {
+        dismissCore(true);
+    }
+
+    private void dismissForPanelReveal() {
+        dismissCore(false);
+    }
+
+    private void dismissCore(boolean hideCurtain) {
         Choreographer.getInstance().removeFrameCallback(this);
         flushFrameStat();
         powerOpenGeneration++;
@@ -2106,7 +2175,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         curlDemo = false;
         uncurlDemo = false;
         uncurlReverting = false;
-        hideCurtain();
+        if (hideCurtain) hideCurtain();
         removeMainOverlay();
     }
 
@@ -2131,7 +2200,9 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             curlBlurPyramid = null;
         }
         if (curlCapturedBitmap != null) {
-            if (!curlCapturedBitmap.isRecycled()) curlCapturedBitmap.recycle();
+            if (curlCapturedBitmap != curtainSnapshot && !curlCapturedBitmap.isRecycled()) {
+                curlCapturedBitmap.recycle();
+            }
             curlCapturedBitmap = null;
         }
         rootContainer = null;
@@ -2548,14 +2619,31 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
     }
 
-    /** Full-screen black cover used while revealing the single-panel UI after a switch. */
+    /**
+     * Discoverable cover for the panel switch: draws the old stationary panel snapshot so the
+     * live single-panel relayout/reflow happens hidden behind it, then cross-fades it out.
+     * Falls back to solid black only when no screenshot was available.
+     */
     private static final class CurtainView extends View {
-        private final Paint paint = new Paint();
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Rect srcRect = new Rect();
+        private final Rect dstRect = new Rect();
+        private Bitmap snapshot;
+        private boolean movingFirst = false;
+        private boolean verticalHinge = true;
         private float coverAlpha = 0f;
 
         CurtainView(Context context) {
             super(context);
             setWillNotDraw(false);
+        }
+
+        void setSnapshot(Bitmap bmp, int stationarySide, boolean movingFirst,
+                boolean verticalHinge) {
+            this.snapshot = bmp;
+            this.movingFirst = movingFirst;
+            this.verticalHinge = verticalHinge;
+            invalidate();
         }
 
         void setCoverAllAlpha(float alpha) {
@@ -2570,8 +2658,40 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             int w = getWidth();
             int h = getHeight();
             if (w <= 0 || h <= 0 || coverAlpha <= 0.001f) return;
-            paint.setColor(Color.argb(Math.round(255f * coverAlpha), 0, 0, 0));
-            canvas.drawRect(0f, 0f, w, h, paint);
+            int alpha = Math.round(255f * coverAlpha);
+            if (snapshot != null && !snapshot.isRecycled()) {
+                int bw = snapshot.getWidth();
+                int bh = snapshot.getHeight();
+                boolean oldDualView = (w == bw && h == bh);
+                if (oldDualView) {
+                    if (verticalHinge) {
+                        int half = bw / 2;
+                        if (movingFirst) srcRect.set(half, 0, bw, bh);
+                        else srcRect.set(0, 0, half, bh);
+                    } else {
+                        int half = bh / 2;
+                        if (movingFirst) srcRect.set(0, half, bw, bh);
+                        else srcRect.set(0, 0, bw, half);
+                    }
+                    dstRect.set(srcRect);
+                } else {
+                    if (verticalHinge) {
+                        int sw = Math.min(w, bw);
+                        if (movingFirst) srcRect.set(bw - sw, 0, bw, bh);
+                        else srcRect.set(0, 0, sw, bh);
+                    } else {
+                        int sh = Math.min(h, bh);
+                        if (movingFirst) srcRect.set(0, bh - sh, bw, bh);
+                        else srcRect.set(0, 0, bw, sh);
+                    }
+                    dstRect.set(0, 0, w, h);
+                }
+                paint.setAlpha(alpha);
+                canvas.drawBitmap(snapshot, srcRect, dstRect, paint);
+            } else {
+                paint.setColor(Color.argb(alpha, 0, 0, 0));
+                canvas.drawRect(0f, 0f, w, h, paint);
+            }
         }
     }
 

@@ -161,10 +161,15 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private final Runnable powerOpenScreenshotTimeout = this::onPowerOpenScreenshotTimeout;
 
     // Folded-back panel curl/uncurl state.
+    private final PostureClassifier postureClassifier = new PostureClassifier();
+    private static final float ML_TRIGGER_CONFIDENCE = 0.68f;
+    private static final float ML_FLIP_CONFIDENCE = 0.85f;
+    private static final long ML_FLIP_WINDOW_MS = 280L;
     private int lastKnownComposition = -1;
     private int lastSingleComposition = COMPOSITION_LEFT;
     private long lastCompositionPollMs = 0L;
-    private int curlStationarySide = COMPOSITION_LEFT; // 0 = left/top stays, 1 = right/bottom stays
+    private int curlStationarySide = COMPOSITION_LEFT; // 0 = physical LEFT stays, 1 = physical RIGHT stays
+    private boolean curlSideCorrected = false;
     private boolean curlReverting = false;
     private boolean curlDemo = false;
     private boolean uncurlDemo = false;
@@ -291,6 +296,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         mainHandler.post(() -> {
             idleAnchorAngle = -1f;
             idleAnchorTimeMs = 0L;
+            postureClassifier.reset();
             previewPendingReopen = false;
             if (!prefs.isEnabled()) {
                 recycleWakeScene();
@@ -335,6 +341,65 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                         () -> startPowerClosingWithBitmap(bmp, 1f, true)));
             } else {
                 startPowerClosingWithBitmap(null, 1f, true);
+            }
+        });
+    }
+
+    /** Feed 50 Hz dual-IMU samples (IMU_0 = physical RIGHT, IMU_1 = physical LEFT) into ML classifier. */
+    public void onDualImuSample(long elapsedMs, float gy0, float gy1, float az0, float az1) {
+        mainHandler.post(() -> {
+            postureClassifier.pushImuSample(elapsedMs, gy0, gy1, az0, az1);
+            if (!prefs.isEnabled() || !isInteractive() || latestAngleDeg < 0f) return;
+
+            if (state == State.IDLE && isDualDisplayNow()) {
+                float angle = predictHingeAngle(elapsedMs);
+                if (angle > CURL_TRIGGER_ANGLE_DEG) {
+                    PostureClassifier.Prediction p =
+                            postureClassifier.classify(elapsedMs, angle, lastKnownComposition);
+                    if ((p.predictedClass == PostureClassifier.CLASS_CURL_BACK_RIGHT
+                            || p.predictedClass == PostureClassifier.CLASS_CURL_BACK_LEFT)
+                            && p.confidence >= ML_TRIGGER_CONFIDENCE
+                            && p.hingeGyroDiff > 0.35f) {
+                        Log.d(TAG, String.format(java.util.Locale.US,
+                                "ML CURL_BACK trigger: %s (conf=%.2f, dom=%.2f, diff=%.2f, ang=%.1f°)",
+                                PostureClassifier.className(p.predictedClass),
+                                p.confidence, p.gyroDominance, p.hingeGyroDiff, angle));
+                        startFoldBackCurl(p.stationaryPhysicalPanel);
+                        return;
+                    }
+                    if ((p.predictedClass == PostureClassifier.CLASS_UNCURL_RIGHT
+                            || p.predictedClass == PostureClassifier.CLASS_UNCURL_LEFT)
+                            && p.confidence >= ML_TRIGGER_CONFIDENCE
+                            && angle > CURL_START_ANGLE_DEG + 10f
+                            && angle <= CURL_END_ANGLE_DEG
+                            && p.hingeGyroDiff < -0.35f) {
+                        Log.d(TAG, String.format(java.util.Locale.US,
+                                "ML UNCURL trigger: %s (conf=%.2f, dom=%.2f, diff=%.2f, ang=%.1f°)",
+                                PostureClassifier.className(p.predictedClass),
+                                p.confidence, p.gyroDominance, p.hingeGyroDiff, angle));
+                        startUncurl(p.stationaryPhysicalPanel);
+                    }
+                }
+            } else if (state == State.FOLD_CURL && !curlDemo && !curlSideCorrected) {
+                long ageMs = SystemClock.uptimeMillis() - startTimeMs;
+                if (ageMs <= ML_FLIP_WINDOW_MS) {
+                    float angle = predictHingeAngle(elapsedMs);
+                    PostureClassifier.Prediction p =
+                            postureClassifier.classify(elapsedMs, angle, lastKnownComposition);
+                    if ((p.predictedClass == PostureClassifier.CLASS_CURL_BACK_RIGHT
+                            || p.predictedClass == PostureClassifier.CLASS_CURL_BACK_LEFT)
+                            && p.confidence >= ML_FLIP_CONFIDENCE
+                            && p.stationaryPhysicalPanel >= 0
+                            && p.stationaryPhysicalPanel != curlStationarySide) {
+                        curlSideCorrected = true;
+                        curlStationarySide = p.stationaryPhysicalPanel;
+                        Log.d(TAG, String.format(java.util.Locale.US,
+                                "ML CURL_BACK side corrected -> stationary=%d (%s conf=%.2f)",
+                                curlStationarySide, PostureClassifier.className(p.predictedClass), p.confidence));
+                        attachSinglePanelOverlay(curlStationarySide);
+                        applyCurlVisuals(displayProgress);
+                    }
+                }
             }
         });
     }
@@ -609,7 +674,25 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         removeMainOverlay();
         curlDemo = false;
         curlReverting = false;
-        curlStationarySide = lastSingleComposition;
+        curlSideCorrected = false;
+        long nowElapsed = SystemClock.elapsedRealtime();
+        float angleNow = predictHingeAngle(nowElapsed);
+        int inferred = postureClassifier.inferStationaryPhysicalPanel(
+                nowElapsed, angleNow, lastKnownComposition, true, lastSingleComposition);
+        startFoldBackCurl(inferred);
+    }
+
+    private void startFoldBackCurl(int stationaryPhysicalPanel) {
+        mainHandler.removeCallbacks(idleClosePredictor);
+        idleClosePredictorScheduled = false;
+        closeHysteresisSinceElapsedMs = 0L;
+        hideCurtain();
+        removeMainOverlay();
+        curlDemo = false;
+        curlReverting = false;
+        curlSideCorrected = false;
+        curlStationarySide = (stationaryPhysicalPanel == COMPOSITION_LEFT || stationaryPhysicalPanel == COMPOSITION_RIGHT)
+                ? stationaryPhysicalPanel : lastSingleComposition;
         Choreographer.getInstance().removeFrameCallback(this);
         state = State.FOLD_CURL;
         displayProgress = 1f;
@@ -621,8 +704,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         attachSinglePanelOverlay(curlStationarySide);
         targetProgress = curlProgressForAngle(predictHingeAngle(SystemClock.elapsedRealtime()));
         Log.d(TAG, String.format(java.util.Locale.US,
-                "FOLD CURL start angle=%.1f° stationary=%d target=%.2f",
-                predictHingeAngle(SystemClock.elapsedRealtime()), curlStationarySide, targetProgress));
+                "FOLD CURL start angle=%.1f° stationary=%d rot=%d target=%.2f",
+                predictHingeAngle(SystemClock.elapsedRealtime()), curlStationarySide, currentDisplayRotation(), targetProgress));
         applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
     }
@@ -663,6 +746,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     private void startUncurl() {
+        startUncurl(-1);
+    }
+
+    private void startUncurl(int explicitStationarySide) {
         if (!prefs.isEnabled() || !isInteractive()) return;
         if (state != State.IDLE) return;
         if (lastKnownComposition != COMPOSITION_DUAL) return;
@@ -671,7 +758,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             mainHandler.postDelayed(() -> {
                 if (state == State.IDLE && lastKnownComposition == COMPOSITION_DUAL
                         && isInteractive()) {
-                    startUncurl();
+                    startUncurl(explicitStationarySide);
                 }
             }, 24L);
             return;
@@ -680,10 +767,16 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         removeMainOverlay();
         uncurlDemo = false;
         uncurlReverting = false;
-        curlStationarySide = lastSingleComposition;
+        long nowElapsed = SystemClock.elapsedRealtime();
+        float angleNow = predictHingeAngle(nowElapsed);
+        if (explicitStationarySide == COMPOSITION_LEFT || explicitStationarySide == COMPOSITION_RIGHT) {
+            curlStationarySide = explicitStationarySide;
+        } else {
+            curlStationarySide = postureClassifier.inferStationaryPhysicalPanel(
+                    nowElapsed, angleNow, lastKnownComposition, false, lastSingleComposition);
+        }
         state = State.UNCURL;
         // Reverse of curl-back, driven by hinge angle from 300° (curled) to 180° (flat).
-        float angleNow = predictHingeAngle(SystemClock.elapsedRealtime());
         float initialProgress = curlProgressForAngle(angleNow);
         displayProgress = initialProgress;
         targetProgress = initialProgress;
@@ -693,8 +786,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
         Log.d(TAG, String.format(java.util.Locale.US,
-                "UNCURL start angle=%.1f° stationary=%d progress=%.2f",
-                angleNow, curlStationarySide, initialProgress));
+                "UNCURL start angle=%.1f° stationary=%d rot=%d progress=%.2f",
+                angleNow, curlStationarySide, currentDisplayRotation(), initialProgress));
     }
 
     private void finishUncurl() {
@@ -1572,6 +1665,40 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
     }
 
+    private int currentDisplayRotation() {
+        try {
+            if (displayManager != null) {
+                Display d = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+                if (d != null) return d.getRotation();
+            }
+        } catch (Throwable ignored) {
+        }
+        return android.view.Surface.ROTATION_0;
+    }
+
+    /**
+     * Maps physical stationary panel (0 = physical LEFT, 1 = physical RIGHT) and current
+     * display rotation into whether the MOVING panel occupies the first screen half
+     * (screen-left when vertical hinge, screen-top when horizontal hinge).
+     */
+    private boolean isMovingPanelFirstOnScreen(int stationaryPhysicalPanel, boolean verticalHinge) {
+        int movingPhysical = (stationaryPhysicalPanel == COMPOSITION_LEFT)
+                ? COMPOSITION_RIGHT : COMPOSITION_LEFT;
+        int rot = currentDisplayRotation();
+        if (verticalHinge) {
+            // ROTATION_0: physical LEFT (0) is screen-left; ROTATION_180: physical RIGHT (1) is screen-left.
+            return rot == android.view.Surface.ROTATION_180
+                    ? (movingPhysical == COMPOSITION_RIGHT)
+                    : (movingPhysical == COMPOSITION_LEFT);
+        } else {
+            // ROTATION_90 (CCW 90°): physical RIGHT (1) is screen-top;
+            // ROTATION_270 (CW 90°): physical LEFT (0) is screen-top.
+            return rot == android.view.Surface.ROTATION_270
+                    ? (movingPhysical == COMPOSITION_LEFT)
+                    : (movingPhysical == COMPOSITION_RIGHT);
+        }
+    }
+
     private void attachSinglePanelOverlay(int stationarySide) {
         removeMainOverlay();
         if (windowManager == null) return;
@@ -1588,7 +1715,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             return;
         }
         boolean verticalHinge = fullW >= fullH;
-        boolean movingFirst = stationarySide != COMPOSITION_LEFT;
+        boolean movingFirst = isMovingPanelFirstOnScreen(stationarySide, verticalHinge);
         int panelW;
         int panelH;
         int x;

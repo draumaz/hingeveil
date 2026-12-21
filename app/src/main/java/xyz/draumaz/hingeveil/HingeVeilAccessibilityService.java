@@ -48,9 +48,19 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
     });
     private ContentObserver compositionObserver;
     private int lastObservedComposition = -1;
+    private PostureTelemetryLogger telemetryLogger;
     private SensorManager sensorManager;
     private Sensor hingeSensor;
+    private Sensor accel0Sensor;
+    private Sensor accel1Sensor;
+    private Sensor gyro0Sensor;
+    private Sensor gyro1Sensor;
     private boolean hingeRegistered = false;
+    private float latestGy0 = 0f;
+    private float latestGy1 = 0f;
+    private float latestAz0 = 9.81f;
+    private float latestAz1 = 9.81f;
+    private long lastImuForwardMs = 0L;
     private volatile float lastKnownAngle = -1f;
 
     private final PowerKeyBridge.Listener powerKeyListener = new PowerKeyBridge.Listener() {
@@ -108,6 +118,21 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
                     }
                 }
             };
+
+    private final BroadcastReceiver telemetryReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || telemetryLogger == null) return;
+            if (!PostureTelemetryLogger.ACTION_TELEMETRY.equals(intent.getAction())) return;
+            String label = intent.getStringExtra(PostureTelemetryLogger.EXTRA_LABEL);
+            boolean enabled = intent.getBooleanExtra(PostureTelemetryLogger.EXTRA_ENABLED, true);
+            if (enabled) {
+                telemetryLogger.start(label);
+            } else {
+                telemetryLogger.stop();
+            }
+        }
+    };
 
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
         @Override
@@ -194,6 +219,9 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         sInstance = this;
         prefs = new VeilPrefs(this);
         overlayController = new VeilOverlayController(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY);
+        telemetryLogger = new PostureTelemetryLogger(this);
+        IntentFilter telemetryFilter = new IntentFilter(PostureTelemetryLogger.ACTION_TELEMETRY);
+        registerReceiver(telemetryReceiver, telemetryFilter, Context.RECEIVER_EXPORTED);
         overlayController.setPowerListener(powerCloseListener);
         overlayController.setScreenshotProvider(callback -> {
             final long tReq = SystemClock.uptimeMillis();
@@ -246,6 +274,7 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
             // Use the default hinge angle sensor (same as HingePos / SystemUI) for fast, responsive updates.
             // Unregistered on ACTION_SCREEN_OFF so it has zero wake impact while closed.
             hingeSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE);
+            discoverDualImuSensors();
         }
 
         IntentFilter filter = new IntentFilter();
@@ -295,6 +324,14 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         try {
             unregisterReceiver(screenReceiver);
         } catch (Exception ignored) {
+        }
+        try {
+            unregisterReceiver(telemetryReceiver);
+        } catch (Exception ignored) {
+        }
+        if (telemetryLogger != null) {
+            telemetryLogger.stop();
+            telemetryLogger = null;
         }
         unregisterHingeSensor();
         if (powerKeyBridge != null) {
@@ -357,16 +394,42 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         if (comp != lastObservedComposition) {
             lastObservedComposition = comp;
             Log.d(TAG, "duo_display_composition=" + comp);
+            if (telemetryLogger != null) {
+                telemetryLogger.onCompositionChanged(comp);
+            }
             if (overlayController != null) {
                 overlayController.onDisplayCompositionChanged(comp);
             }
         }
     }
 
+    private void discoverDualImuSensors() {
+        if (sensorManager == null) return;
+        for (Sensor s : sensorManager.getSensorList(Sensor.TYPE_ACCELEROMETER)) {
+            if (s.isWakeUpSensor()) continue;
+            String n = s.getName();
+            if (n.contains("_0") && accel0Sensor == null) accel0Sensor = s;
+            else if (n.contains("_1") && accel1Sensor == null) accel1Sensor = s;
+        }
+        for (Sensor s : sensorManager.getSensorList(Sensor.TYPE_GYROSCOPE)) {
+            if (s.isWakeUpSensor() || s.getName().toLowerCase(java.util.Locale.US).contains("corrected")) continue;
+            String n = s.getName();
+            if (n.contains("_0") && gyro0Sensor == null) gyro0Sensor = s;
+            else if (n.contains("_1") && gyro1Sensor == null) gyro1Sensor = s;
+        }
+        Log.i(TAG, "Dual IMUs: a0=" + (accel0Sensor != null) + " a1=" + (accel1Sensor != null)
+                + " g0=" + (gyro0Sensor != null) + " g1=" + (gyro1Sensor != null));
+    }
+
     private void registerHingeSensor() {
         if (sensorManager != null && hingeSensor != null && !hingeRegistered) {
             hingeRegistered = sensorManager.registerListener(
                     this, hingeSensor, SensorManager.SENSOR_DELAY_FASTEST);
+            int imuUs = 20_000; // 50 Hz dual-IMU posture tracking while interactive
+            if (accel0Sensor != null) sensorManager.registerListener(this, accel0Sensor, imuUs);
+            if (accel1Sensor != null) sensorManager.registerListener(this, accel1Sensor, imuUs);
+            if (gyro0Sensor != null) sensorManager.registerListener(this, gyro0Sensor, imuUs);
+            if (gyro1Sensor != null) sensorManager.registerListener(this, gyro1Sensor, imuUs);
         }
     }
 
@@ -379,13 +442,37 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
 
     @Override
     public void onSensorChanged(SensorEvent event) {
-        if (event.sensor.getType() != Sensor.TYPE_HINGE_ANGLE || event.values.length == 0) {
+        if (event.sensor.getType() == Sensor.TYPE_HINGE_ANGLE && event.values.length > 0) {
+            float angle = event.values[0];
+            lastKnownAngle = angle;
+            long sampleMs = event.timestamp / 1_000_000L;
+            if (telemetryLogger != null) {
+                telemetryLogger.onHingeAngle(angle, sampleMs);
+            }
+            if (overlayController != null) {
+                overlayController.onHingeAngle(angle, sampleMs);
+            }
             return;
         }
-        float angle = event.values[0];
-        lastKnownAngle = angle;
-        if (overlayController != null) {
-            overlayController.onHingeAngle(angle, event.timestamp / 1_000_000L);
+        if (event.values.length < 3) return;
+        Sensor s = event.sensor;
+        if (s == gyro0Sensor) {
+            latestGy0 = event.values[1];
+        } else if (s == gyro1Sensor) {
+            latestGy1 = event.values[1];
+        } else if (s == accel0Sensor) {
+            latestAz0 = event.values[2];
+            return;
+        } else if (s == accel1Sensor) {
+            latestAz1 = event.values[2];
+            return;
+        } else {
+            return;
+        }
+        long nowMs = SystemClock.elapsedRealtime();
+        if (nowMs - lastImuForwardMs >= 18L && overlayController != null) {
+            lastImuForwardMs = nowMs;
+            overlayController.onDualImuSample(nowMs, latestGy0, latestGy1, latestAz0, latestAz1);
         }
     }
 

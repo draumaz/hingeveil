@@ -3,14 +3,17 @@ package xyz.draumaz.hingeveil;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Camera;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ComposeShader;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.RenderEffect;
@@ -137,6 +140,12 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private final VeilPrefs prefs;
     private final int windowType;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final java.util.concurrent.ExecutorService blurExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "hv-blur");
+                t.setDaemon(true);
+                return t;
+            });
 
     private ScreenshotProvider screenshotProvider;
     private PowerListener powerListener;
@@ -190,10 +199,16 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private HingeVeilView veilView;
     private SinglePanelFrameView singleFrameView;
     private SinglePanelVeilView singleVeilView;
+    private SinglePanel3DView single3dView;
     private SurfaceView blurSurfaceView;
     private WindowManager.LayoutParams layoutParams;
     private boolean attached = false;
     private Bitmap capturedBitmap;
+    private Bitmap curlCapturedBitmap;
+    private BlurPyramid curlBlurPyramid;
+    private int curlCaptureGeneration = 0;
+    private long curl3dFadeStartMs = 0L;
+    private static final long CURL_3D_FADE_MS = 90L;
 
     private FrameLayout curtainContainer;
     private CurtainView curtainView;
@@ -222,6 +237,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private float hingeVelocityDegPerMs = 0f;
     private float hingeSampleIntervalMs = HINGE_DEFAULT_INTERVAL_MS;
     private float hingePredictedAngle = -1f;
+    // 50 Hz dual-gyro complementary angle tracker (integrates (gy0 - gy1) between sparse hinge HAL samples).
+    private float gyroIntegratedAngle = -1f;
+    private long lastGyroIntegrateMs = 0L;
+    private static final float RAD_TO_DEG = 57.2957795f;
 
     // Tracks downward closing motion while IDLE so folding 180° -> 0° engages the reverse 3D veil.
     private float idleAnchorAngle = -1f;
@@ -352,6 +371,15 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                                 float az0, float az1) {
         mainHandler.post(() -> {
             postureClassifier.pushImuSample(elapsedMs, gx0, gy0, gz0, gx1, gy1, gz1, az0, az1);
+            // Integrate 50 Hz relative hinge angular velocity (gy0 - gy1) for zero-step 60 fps curl tracking.
+            if (gyroIntegratedAngle >= 0f && lastGyroIntegrateMs > 0L) {
+                long dtMs = elapsedMs - lastGyroIntegrateMs;
+                if (dtMs > 0L && dtMs < 150L) {
+                    float dDeg = (gy0 - gy1) * RAD_TO_DEG * (dtMs / 1000f);
+                    gyroIntegratedAngle = Math.max(0f, Math.min(360f, gyroIntegratedAngle + dDeg));
+                }
+            }
+            lastGyroIntegrateMs = elapsedMs;
             if (!prefs.isEnabled() || !isInteractive() || latestAngleDeg < 0f) return;
 
             if (state == State.IDLE && isDualDisplayNow()) {
@@ -400,7 +428,14 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                         Log.d(TAG, String.format(java.util.Locale.US,
                                 "ML CURL_BACK side corrected -> stationary=%d (%s conf=%.2f)",
                                 curlStationarySide, PostureClassifier.className(p.predictedClass), p.confidence));
-                        attachSinglePanelOverlay(curlStationarySide);
+                        Bitmap keepBmp = curlCapturedBitmap;
+                        BlurPyramid keepPyr = curlBlurPyramid;
+                        curlCapturedBitmap = null;
+                        curlBlurPyramid = null;
+                        attachSinglePanelOverlay(curlStationarySide, keepBmp, keepPyr);
+                        if (keepBmp == null) {
+                            requestCurl3dScreenshot();
+                        }
                         applyCurlVisuals(displayProgress);
                     }
                 }
@@ -507,6 +542,12 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         hingeSampleAngle = angleDeg;
         hingeSampleTimeMs = sampleTimeMs;
         hingePredictedAngle = -1f;
+        // Anchor complementary gyro-integrated angle gently toward each real hinge HAL sample.
+        if (gyroIntegratedAngle < 0f || Math.abs(angleDeg - gyroIntegratedAngle) > 25f) {
+            gyroIntegratedAngle = angleDeg;
+        } else {
+            gyroIntegratedAngle = gyroIntegratedAngle * 0.45f + angleDeg * 0.55f;
+        }
     }
 
     private void resetHingePrediction() {
@@ -516,6 +557,17 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         hingeVelocityDegPerMs = 0f;
         hingeSampleIntervalMs = HINGE_DEFAULT_INTERVAL_MS;
         hingePredictedAngle = -1f;
+        gyroIntegratedAngle = -1f;
+        lastGyroIntegrateMs = 0L;
+    }
+
+    /** High-frequency (50 Hz gyro-integrated) hinge angle for silky curl/uncurl tracking. */
+    private float smoothCurlAngle(long nowElapsedMs) {
+        if (gyroIntegratedAngle >= 0f && lastGyroIntegrateMs > 0L
+                && (nowElapsedMs - lastGyroIntegrateMs) < 150L) {
+            return gyroIntegratedAngle;
+        }
+        return predictHingeAngle(nowElapsedMs);
     }
 
     /**
@@ -704,14 +756,44 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         startTimeMs = now;
         lastFrameNanos = 0L;
         // Reversed, single-panel adaptation of the standard opening veil: live blur/dim +
-        // blurred 3D wake frame + hinge gradient/crease over only the curling panel.
-        attachSinglePanelOverlay(curlStationarySide);
+        // subtle hinge-tracked 3D perspective fold + blurred wake frame + hinge gradient/crease.
+        attachSinglePanelOverlay(curlStationarySide, null, null);
+        requestCurl3dScreenshot();
         targetProgress = curlProgressForAngle(predictHingeAngle(SystemClock.elapsedRealtime()));
         Log.d(TAG, String.format(java.util.Locale.US,
                 "FOLD CURL start angle=%.1f° stationary=%d rot=%d target=%.2f",
                 predictHingeAngle(SystemClock.elapsedRealtime()), curlStationarySide, currentDisplayRotation(), targetProgress));
         applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
+    }
+
+    private void requestCurl3dScreenshot() {
+        if (screenshotProvider == null) return;
+        final int gen = ++curlCaptureGeneration;
+        screenshotProvider.capture(bmp -> {
+            if (bmp == null) return;
+            blurExecutor.execute(() -> {
+                BlurPyramid pyr = BlurPyramid.build(bmp);
+                mainHandler.post(() -> {
+                    if (gen != curlCaptureGeneration || !attached || single3dView == null
+                            || (state != State.FOLD_CURL && state != State.UNCURL)) {
+                        if (pyr != null) pyr.recycle();
+                        if (!bmp.isRecycled()) bmp.recycle();
+                        return;
+                    }
+                    if (curlBlurPyramid != null) curlBlurPyramid.recycle();
+                    if (curlCapturedBitmap != null && !curlCapturedBitmap.isRecycled()) {
+                        curlCapturedBitmap.recycle();
+                    }
+                    curlCapturedBitmap = bmp;
+                    curlBlurPyramid = pyr;
+                    curl3dFadeStartMs = SystemClock.uptimeMillis();
+                    single3dView.setSource(bmp, pyr);
+                    applyCurlVisuals(displayProgress);
+                    Log.d(TAG, "Single-panel 3D curl pyramid attached (" + bmp.getWidth() + "x" + bmp.getHeight() + ")");
+                });
+            });
+        });
     }
 
     private void finishFoldCurl(boolean reveal) {
@@ -786,7 +868,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         targetProgress = initialProgress;
         startTimeMs = SystemClock.uptimeMillis();
         lastFrameNanos = 0L;
-        attachSinglePanelOverlay(curlStationarySide);
+        attachSinglePanelOverlay(curlStationarySide, null, null);
         applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
         Log.d(TAG, String.format(java.util.Locale.US,
@@ -941,6 +1023,27 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private void startCurlPreview() {
         hideCurtain();
         removeMainOverlay();
+        if (screenshotProvider != null) {
+            final int gen = ++curlCaptureGeneration;
+            screenshotProvider.capture(bmp -> blurExecutor.execute(() -> {
+                BlurPyramid pyr = bmp != null ? BlurPyramid.build(bmp) : null;
+                mainHandler.post(() -> {
+                    if (gen != curlCaptureGeneration) {
+                        if (pyr != null) pyr.recycle();
+                        if (bmp != null && !bmp.isRecycled()) bmp.recycle();
+                        return;
+                    }
+                    startCurlPreviewWithBitmap(bmp, pyr);
+                });
+            }));
+        } else {
+            startCurlPreviewWithBitmap(null, null);
+        }
+    }
+
+    private void startCurlPreviewWithBitmap(Bitmap bmp, BlurPyramid pyr) {
+        hideCurtain();
+        removeMainOverlay();
         curlStationarySide = lastSingleComposition;
         curlDemo = true;
         curlReverting = false;
@@ -948,12 +1051,13 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         displayProgress = 1f;
         targetProgress = 0f;
         curlDemoStartMs = SystemClock.uptimeMillis();
+        curl3dFadeStartMs = curlDemoStartMs - CURL_3D_FADE_MS;
         startTimeMs = curlDemoStartMs;
         lastFrameNanos = 0L;
-        attachSinglePanelOverlay(curlStationarySide);
+        attachSinglePanelOverlay(curlStationarySide, bmp, pyr);
         applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
-        Log.d(TAG, "CURL preview start (single-panel=" + (singleVeilView != null) + ")");
+        Log.d(TAG, "CURL preview start (3d=" + (bmp != null) + ")");
     }
 
     private void beginUncurlDemo() {
@@ -1003,6 +1107,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             previewPendingReopen = false;
             recycleWakeScene();
             dismissImmediately();
+            blurExecutor.shutdownNow();
         });
     }
 
@@ -1483,7 +1588,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 }
             } else {
                 long elapsed = SystemClock.elapsedRealtime();
-                float angle = predictHingeAngle(elapsed);
+                float angle = smoothCurlAngle(elapsed);
                 if (!curlReverting && (elapsed - hingeSampleTimeMs) > CURL_IDLE_REVERT_MS) {
                     curlReverting = true;
                     Log.d(TAG, "Fold curl idle timeout; reverting");
@@ -1493,7 +1598,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 } else {
                     targetProgress = curlProgressForAngle(angle);
                 }
-                float factor = 1f - (float) Math.exp(-dtSec * SMOOTHING_RATE);
+                float factor = 1f - (float) Math.exp(-dtSec * 14f);
                 displayProgress += (targetProgress - displayProgress) * factor;
                 displayProgress = clamp01(displayProgress);
                 applyCurlVisuals(displayProgress);
@@ -1516,7 +1621,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 Choreographer.getInstance().postFrameCallback(this);
             } else {
                 long elapsed = SystemClock.elapsedRealtime();
-                float angle = predictHingeAngle(elapsed);
+                float angle = smoothCurlAngle(elapsed);
                 if (!uncurlReverting
                         && (elapsed - hingeSampleTimeMs) > CURL_IDLE_REVERT_MS) {
                     uncurlReverting = true;
@@ -1527,7 +1632,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 } else {
                     targetProgress = curlProgressForAngle(angle);
                 }
-                float factor = 1f - (float) Math.exp(-dtSec * SMOOTHING_RATE);
+                float factor = 1f - (float) Math.exp(-dtSec * 14f);
                 displayProgress += (targetProgress - displayProgress) * factor;
                 displayProgress = clamp01(displayProgress);
                 applyCurlVisuals(displayProgress);
@@ -1626,23 +1731,33 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
     }
 
-    /** Reversed/forward single-panel adaptation of the standard two-panel opening visuals. */
+    /** Reversed/forward single-panel adaptation with single-pass 60fps progressive 3D blur. */
     private void applyCurlVisuals(float progress) {
         float inv = 1f - clamp01(progress);
-        int frameBlurPx = Math.round(prefs.getMaxBlurPx() * (float) Math.pow(inv, 2.1));
-        int openBlurPx = Math.round(prefs.getMaxBlurPx() * 1.35f * (float) Math.pow(inv, 1.75));
+        float maxBlur = prefs.getMaxBlurPx();
+        int baseBlurPx = Math.round(maxBlur * 1.10f * (float) Math.pow(inv, 1.30));
+        int openBlurPx = Math.round(maxBlur * 2.10f * (float) Math.pow(inv, 1.25));
         if (state == State.FOLD_CURL || state == State.UNCURL) {
             openBlurPx = Math.max(1, openBlurPx);
         }
-        if (singleFrameView != null) {
-            singleFrameView.setDepthAndBlur(inv, frameBlurPx);
+        boolean has3d = single3dView != null && single3dView.hasBitmap();
+        float sceneAlpha = 0f;
+        if (has3d) {
+            float fadeIn = clamp01((SystemClock.uptimeMillis() - curl3dFadeStartMs) / (float) CURL_3D_FADE_MS);
+            float flatBlend = clamp01(inv / 0.045f);
+            sceneAlpha = fadeIn * flatBlend;
+            single3dView.setState(inv, sceneAlpha);
+            if (singleFrameView != null) {
+                singleFrameView.setDepthAndBlur(inv * (1f - sceneAlpha), baseBlurPx);
+            }
+        } else if (singleFrameView != null) {
+            singleFrameView.setDepthAndBlur(inv, baseBlurPx);
         }
         if (singleVeilView != null) {
             singleVeilView.setVeilIntensity(inv);
         }
-        // Same SurfaceFlinger blur radius as the standard open/close window blur, applied as
-        // a blur region on our half-display window surface so only the moved panel blurs.
-        applySinglePanelSfBlur(openBlurPx);
+        // Disable redundant SurfaceFlinger blur once the opaque 3D glass scene fully covers the panel.
+        applySinglePanelSfBlur(sceneAlpha >= 0.99f ? 0 : openBlurPx);
     }
 
     private void applySinglePanelSfBlur(int blurRadius) {
@@ -1711,9 +1826,13 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
     }
 
-    private void attachSinglePanelOverlay(int stationarySide) {
+    private void attachSinglePanelOverlay(int stationarySide, Bitmap sceneBitmap, BlurPyramid pyramid) {
         removeMainOverlay();
-        if (windowManager == null) return;
+        if (windowManager == null) {
+            if (pyramid != null) pyramid.recycle();
+            if (sceneBitmap != null && !sceneBitmap.isRecycled()) sceneBitmap.recycle();
+            return;
+        }
         int fullW = 0;
         int fullH = 0;
         try {
@@ -1723,6 +1842,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         } catch (Throwable ignored) {
         }
         if (fullW <= 0 || fullH <= 0) {
+            if (pyramid != null) pyramid.recycle();
+            if (sceneBitmap != null && !sceneBitmap.isRecycled()) sceneBitmap.recycle();
             Log.w(TAG, "Single-panel overlay: missing display metrics");
             return;
         }
@@ -1756,6 +1877,12 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         blurView.setBackgroundColor(Color.TRANSPARENT);
         blurView.getHolder().setFormat(PixelFormat.TRANSLUCENT);
         container.addView(blurView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        SinglePanel3DView panel3d = new SinglePanel3DView(context, hingeEdge, movingFirst, verticalHinge);
+        if (sceneBitmap != null && !sceneBitmap.isRecycled()) {
+            panel3d.setSource(sceneBitmap, pyramid);
+        }
+        container.addView(panel3d, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         SinglePanelFrameView frame = new SinglePanelFrameView(context, hingeEdge);
         SinglePanelVeilView veil = new SinglePanelVeilView(context, hingeEdge);
@@ -1796,15 +1923,20 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         try {
             windowManager.addView(container, lp);
             rootContainer = container;
+            single3dView = panel3d;
             singleFrameView = frame;
             singleVeilView = veil;
             blurSurfaceView = blurView;
             layoutParams = lp;
             capturedBitmap = null;
+            curlCapturedBitmap = sceneBitmap;
+            curlBlurPyramid = pyramid;
             lastAppliedBlurPx = -1;
             lastAppliedDim = -1f;
             attached = true;
         } catch (Exception e) {
+            if (pyramid != null) pyramid.recycle();
+            if (sceneBitmap != null && !sceneBitmap.isRecycled()) sceneBitmap.recycle();
             Log.e(TAG, "Failed to attach single-panel veil overlay", e);
             attached = false;
         }
@@ -1993,10 +2125,20 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             if (!capturedBitmap.isRecycled()) capturedBitmap.recycle();
             capturedBitmap = null;
         }
+        curlCaptureGeneration++;
+        if (curlBlurPyramid != null) {
+            curlBlurPyramid.recycle();
+            curlBlurPyramid = null;
+        }
+        if (curlCapturedBitmap != null) {
+            if (!curlCapturedBitmap.isRecycled()) curlCapturedBitmap.recycle();
+            curlCapturedBitmap = null;
+        }
         rootContainer = null;
         depthSceneView = null;
         wakeFrameView = null;
         veilView = null;
+        single3dView = null;
         singleFrameView = null;
         singleVeilView = null;
         blurSurfaceView = null;
@@ -2074,21 +2216,250 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                     : new LinearGradient(0f, 0f, 0f, h, colors, stops, Shader.TileMode.CLAMP));
             canvas.drawRect(0f, 0f, w, h, gradientPaint);
 
-            float creaseStrength = (float) Math.pow(inv, 0.9) * 0.55f;
+            // Physical hinge cast shadow: stationary panel casts a soft elevation shadow onto
+            // the receding curling panel as it swings behind the crease.
+            float creaseStrength = (float) Math.pow(inv, 0.78) * 0.68f;
             int creaseAlpha = Math.round(255f * creaseStrength);
             if (creaseAlpha > 1) {
-                float span = Math.min(1f, 0.08f + 0.44f * inv);
+                float span = Math.min(1f, 0.10f + 0.40f * inv);
                 int clear = Color.argb(0, 0, 0, 0);
+                int midDark = Color.argb(Math.round(creaseAlpha * 0.42f), 0, 0, 0);
                 int dark = Color.argb(creaseAlpha, 0, 0, 0);
-                int[] cc = hingeAtStart ? new int[]{dark, clear} : new int[]{clear, dark};
+                int[] cc = hingeAtStart ? new int[]{dark, midDark, clear} : new int[]{clear, midDark, dark};
                 float[] cs = hingeAtStart
-                        ? new float[]{0f, span}
-                        : new float[]{1f - span, 1f};
+                        ? new float[]{0f, span * 0.35f, span}
+                        : new float[]{1f - span, 1f - span * 0.35f, 1f};
                 creasePaint.setShader(vertical
                         ? new LinearGradient(0f, 0f, w, 0f, cc, cs, Shader.TileMode.CLAMP)
                         : new LinearGradient(0f, 0f, 0f, h, cc, cs, Shader.TileMode.CLAMP));
                 canvas.drawRect(0f, 0f, w, h, creasePaint);
             }
+        }
+    }
+
+    /**
+     * Single-pass 60 fps hinge-tracked 3D glass-card view for the curling single panel.
+     * Renders ambient color wash + morphing rounded 3D card + pre-blurred BlurPyramid progressive
+     * outer-edge blur (via cached ComposeShader, zero per-frame RenderEffect or saveLayer).
+     */
+    private static final class SinglePanel3DView extends View {
+        private static final float MAX_CURL_Z_DEPTH = 140f;
+        private static final float MAX_CURL_TILT_DEG = 28f;
+        private static final float MAX_CARD_CORNER_RADIUS_PX = 42f;
+        private static final float AMBIENT_SCALE = 1.14f;
+
+        private final int hingeEdge;
+        private final boolean movingFirst;
+        private final boolean verticalHinge;
+        private final Camera camera = new Camera();
+        private final Matrix matrix = new Matrix();
+        private final Matrix shaderMatrix = new Matrix();
+        private final Paint backdropPaint = new Paint();
+        private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint medPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint heavyPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path cardClipPath = new Path();
+        private final Rect srcRect = new Rect();
+        private final Rect medSrcRect = new Rect();
+        private final Rect heavySrcRect = new Rect();
+        private final Rect dstRect = new Rect();
+        private final RectF cardRectF = new RectF();
+        private final RectF ambientDst = new RectF();
+
+        private Bitmap bitmap;
+        private BlurPyramid pyramid;
+        private Bitmap cachedShaderHeavy;
+        private int cachedShaderW = -1;
+        private int cachedShaderH = -1;
+        private float intensity = 0f;
+        private float sceneAlpha = 0f;
+
+        SinglePanel3DView(Context context, int hingeEdge, boolean movingFirst, boolean verticalHinge) {
+            super(context);
+            this.hingeEdge = hingeEdge;
+            this.movingFirst = movingFirst;
+            this.verticalHinge = verticalHinge;
+            setWillNotDraw(false);
+            backdropPaint.setColor(Color.BLACK);
+            rimPaint.setStyle(Paint.Style.STROKE);
+            rimPaint.setStrokeWidth(2.2f);
+        }
+
+        void setSource(Bitmap bmp, BlurPyramid pyr) {
+            this.bitmap = bmp;
+            this.pyramid = pyr;
+            this.cachedShaderHeavy = null;
+            invalidate();
+        }
+
+        boolean hasBitmap() {
+            return bitmap != null && !bitmap.isRecycled();
+        }
+
+        void setState(float inv, float alpha) {
+            float clampedInv = clamp01(inv);
+            float clampedAlpha = clamp01(alpha);
+            if (Math.abs(clampedInv - intensity) >= 0.0005f
+                    || Math.abs(clampedAlpha - sceneAlpha) >= 0.002f) {
+                intensity = clampedInv;
+                sceneAlpha = clampedAlpha;
+                invalidate();
+            }
+        }
+
+        private void ensureHeavyShader(Bitmap heavyBmp, int w, int h) {
+            if (heavyBmp == cachedShaderHeavy && w == cachedShaderW && h == cachedShaderH) return;
+            cachedShaderHeavy = heavyBmp;
+            cachedShaderW = w;
+            cachedShaderH = h;
+            int hbw = heavyBmp.getWidth();
+            int hbh = heavyBmp.getHeight();
+            int sx, sy, sw, sh;
+            if (verticalHinge) {
+                sw = hbw / 2;
+                sh = hbh;
+                sx = movingFirst ? 0 : sw;
+                sy = 0;
+            } else {
+                sw = hbw;
+                sh = hbh / 2;
+                sx = 0;
+                sy = movingFirst ? 0 : sh;
+            }
+            BitmapShader bs = new BitmapShader(heavyBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            shaderMatrix.reset();
+            shaderMatrix.setTranslate(-sx, -sy);
+            shaderMatrix.postScale(w / (float) Math.max(1, sw), h / (float) Math.max(1, sh));
+            bs.setLocalMatrix(shaderMatrix);
+
+            boolean vertical = hingeEdge == HINGE_EDGE_LEFT || hingeEdge == HINGE_EDGE_RIGHT;
+            boolean hingeAtStart = hingeEdge == HINGE_EDGE_LEFT || hingeEdge == HINGE_EDGE_TOP;
+            int clear = Color.argb(0, 0, 0, 0);
+            int mid = Color.argb(175, 0, 0, 0);
+            int full = Color.argb(255, 0, 0, 0);
+            int[] colors = hingeAtStart
+                    ? new int[]{clear, mid, full, full}
+                    : new int[]{full, full, mid, clear};
+            float[] stops = hingeAtStart
+                    ? new float[]{0.0f, 0.35f, 0.72f, 1.0f}
+                    : new float[]{0.0f, 0.28f, 0.65f, 1.0f};
+            LinearGradient mask = vertical
+                    ? new LinearGradient(0f, 0f, w, 0f, colors, stops, Shader.TileMode.CLAMP)
+                    : new LinearGradient(0f, 0f, 0f, h, colors, stops, Shader.TileMode.CLAMP);
+            heavyPaint.setShader(new ComposeShader(bs, mask, PorterDuff.Mode.DST_IN));
+        }
+
+        private void fillHalfRect(Rect r, int bw, int bh) {
+            if (verticalHinge) {
+                int halfBw = bw / 2;
+                if (movingFirst) r.set(0, 0, halfBw, bh);
+                else r.set(halfBw, 0, bw, bh);
+            } else {
+                int halfBh = bh / 2;
+                if (movingFirst) r.set(0, 0, bw, halfBh);
+                else r.set(0, halfBh, bw, bh);
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            if (bitmap == null || bitmap.isRecycled() || sceneAlpha <= 0.005f) return;
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            int alphaInt = Math.round(255f * sceneAlpha);
+            // 1. Pure OLED black backdrop + subtle ambient color wash from tiny 1/10x blurred texture
+            backdropPaint.setAlpha(alphaInt);
+            canvas.drawRect(0f, 0f, w, h, backdropPaint);
+
+            boolean hasPyr = pyramid != null && pyramid.isValid();
+            if (hasPyr) {
+                float rise = clamp01(intensity / 0.12f);
+                float fadeToBlack = 1f - clamp01((intensity - 0.28f) / 0.58f);
+                int glowInt = Math.round(255f * sceneAlpha * rise * fadeToBlack * 0.32f);
+                if (glowInt > 1) {
+                    fillHalfRect(heavySrcRect, pyramid.heavy.getWidth(), pyramid.heavy.getHeight());
+                    float padX = w * (AMBIENT_SCALE - 1f) * 0.5f;
+                    float padY = h * (AMBIENT_SCALE - 1f) * 0.5f;
+                    ambientDst.set(-padX, -padY, w + padX, h + padY);
+                    medPaint.setAlpha(glowInt);
+                    canvas.drawBitmap(pyramid.heavy, heavySrcRect, ambientDst, medPaint);
+                }
+            }
+
+            // 2. Hinge-pivoted 3D perspective transform
+            fillHalfRect(srcRect, bitmap.getWidth(), bitmap.getHeight());
+            dstRect.set(0, 0, w, h);
+
+            float depth = (float) Math.pow(intensity, 1.15);
+            float zDepth = depth * MAX_CURL_Z_DEPTH;
+            float tiltDeg = depth * MAX_CURL_TILT_DEG;
+
+            float pivotX, pivotY, signedTilt;
+            boolean rotateY;
+            switch (hingeEdge) {
+                case HINGE_EDGE_LEFT:
+                    pivotX = 0f; pivotY = h * 0.5f; rotateY = true; signedTilt = tiltDeg; break;
+                case HINGE_EDGE_RIGHT:
+                    pivotX = w; pivotY = h * 0.5f; rotateY = true; signedTilt = -tiltDeg; break;
+                case HINGE_EDGE_TOP:
+                    pivotX = w * 0.5f; pivotY = 0f; rotateY = false; signedTilt = -tiltDeg; break;
+                default:
+                    pivotX = w * 0.5f; pivotY = h; rotateY = false; signedTilt = tiltDeg; break;
+            }
+
+            camera.save();
+            camera.setLocation(0f, 0f, -18f);
+            camera.translate(0f, 0f, zDepth);
+            if (rotateY) camera.rotateY(signedTilt);
+            else camera.rotateX(signedTilt);
+            camera.getMatrix(matrix);
+            camera.restore();
+            matrix.preTranslate(-pivotX, -pivotY);
+            matrix.postTranslate(pivotX, pivotY);
+
+            canvas.save();
+            canvas.concat(matrix);
+            float radius = MAX_CARD_CORNER_RADIUS_PX * clamp01(intensity / 0.25f);
+            cardRectF.set(0f, 0f, w, h);
+            if (radius > 0.5f) {
+                cardClipPath.reset();
+                cardClipPath.addRoundRect(cardRectF, radius, radius, Path.Direction.CW);
+                canvas.clipPath(cardClipPath);
+            }
+
+            bitmapPaint.setAlpha(alphaInt);
+            canvas.drawBitmap(bitmap, srcRect, dstRect, bitmapPaint);
+
+            if (hasPyr) {
+                // Progressive temporal + spatial frosted blur (zero per-frame GPU blur passes!)
+                float medMix = clamp01(intensity * 2.1f) * sceneAlpha;
+                int medAlpha = Math.round(255f * medMix);
+                if (medAlpha > 2) {
+                    fillHalfRect(medSrcRect, pyramid.med.getWidth(), pyramid.med.getHeight());
+                    medPaint.setAlpha(medAlpha);
+                    canvas.drawBitmap(pyramid.med, medSrcRect, dstRect, medPaint);
+                }
+                float heavyMix = clamp01((intensity - 0.03f) * 1.65f) * sceneAlpha;
+                int heavyAlpha = Math.round(255f * heavyMix);
+                if (heavyAlpha > 2) {
+                    ensureHeavyShader(pyramid.heavy, w, h);
+                    heavyPaint.setAlpha(heavyAlpha);
+                    canvas.drawRect(0f, 0f, w, h, heavyPaint);
+                }
+            }
+
+            // Hairline translucent frosted-glass rim around the rounded 3D card
+            float rimStrength = (float) Math.sin(intensity * Math.PI) * 0.24f * sceneAlpha;
+            int rimAlpha = Math.round(255f * rimStrength);
+            if (rimAlpha > 2) {
+                rimPaint.setColor(Color.argb(rimAlpha, 255, 255, 255));
+                cardRectF.inset(1.1f, 1.1f);
+                canvas.drawRoundRect(cardRectF, radius, radius, rimPaint);
+            }
+            canvas.restore();
         }
     }
 

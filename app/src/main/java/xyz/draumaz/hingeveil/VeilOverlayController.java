@@ -346,9 +346,12 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     /** Feed 50 Hz dual-IMU samples (IMU_0 = physical RIGHT, IMU_1 = physical LEFT) into ML classifier. */
-    public void onDualImuSample(long elapsedMs, float gy0, float gy1, float az0, float az1) {
+    public void onDualImuSample(long elapsedMs,
+                                float gx0, float gy0, float gz0,
+                                float gx1, float gy1, float gz1,
+                                float az0, float az1) {
         mainHandler.post(() -> {
-            postureClassifier.pushImuSample(elapsedMs, gy0, gy1, az0, az1);
+            postureClassifier.pushImuSample(elapsedMs, gx0, gy0, gz0, gx1, gy1, gz1, az0, az1);
             if (!prefs.isEnabled() || !isInteractive() || latestAngleDeg < 0f) return;
 
             if (state == State.IDLE && isDualDisplayNow()) {
@@ -359,11 +362,12 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                     if ((p.predictedClass == PostureClassifier.CLASS_CURL_BACK_RIGHT
                             || p.predictedClass == PostureClassifier.CLASS_CURL_BACK_LEFT)
                             && p.confidence >= ML_TRIGGER_CONFIDENCE
-                            && p.hingeGyroDiff > 0.35f) {
+                            && p.hingeGyroDiff > 0.35f
+                            && p.foldPurity >= 0.40f) {
                         Log.d(TAG, String.format(java.util.Locale.US,
-                                "ML CURL_BACK trigger: %s (conf=%.2f, dom=%.2f, diff=%.2f, ang=%.1f°)",
+                                "ML CURL_BACK trigger: %s (conf=%.2f, dom=%.2f, diff=%.2f, purity=%.2f, ang=%.1f°)",
                                 PostureClassifier.className(p.predictedClass),
-                                p.confidence, p.gyroDominance, p.hingeGyroDiff, angle));
+                                p.confidence, p.gyroDominance, p.hingeGyroDiff, p.foldPurity, angle));
                         startFoldBackCurl(p.stationaryPhysicalPanel);
                         return;
                     }
@@ -869,6 +873,14 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             return false;
         }
         long nowElapsed = SystemClock.elapsedRealtime();
+        if (!postureClassifier.isIntentionalClose(nowElapsed, angleDeg, lastKnownComposition)) {
+            if (closeHysteresisSinceElapsedMs != 0L) {
+                Log.d(TAG, String.format(java.util.Locale.US,
+                        "Close candidate %.1f° rejected by ML jostle filter", angleDeg));
+                closeHysteresisSinceElapsedMs = 0L;
+            }
+            return false;
+        }
         if (closeHysteresisSinceElapsedMs == 0L) {
             closeHysteresisSinceElapsedMs = nowElapsed;
             Log.d(TAG, String.format(java.util.Locale.US,
@@ -879,7 +891,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         if (nowElapsed - closeHysteresisSinceElapsedMs >= CLOSE_HYSTERESIS_CONFIRM_MS) {
             closeHysteresisSinceElapsedMs = 0L;
             Log.d(TAG, String.format(java.util.Locale.US,
-                    "Predictive CLOSE trigger at %.1f° after %dms hysteresis",
+                    "ML-verified CLOSE trigger at %.1f° after %dms hysteresis",
                     angleDeg, CLOSE_HYSTERESIS_CONFIRM_MS));
             beginClosing(angleDeg, nowMs);
             return true;

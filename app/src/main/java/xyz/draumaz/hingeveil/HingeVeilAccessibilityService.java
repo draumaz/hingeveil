@@ -56,8 +56,12 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
     private Sensor gyro0Sensor;
     private Sensor gyro1Sensor;
     private boolean hingeRegistered = false;
+    private float latestGx0 = 0f;
     private float latestGy0 = 0f;
+    private float latestGz0 = 0f;
+    private float latestGx1 = 0f;
     private float latestGy1 = 0f;
+    private float latestGz1 = 0f;
     private float latestAz0 = 9.81f;
     private float latestAz1 = 9.81f;
     private long lastImuForwardMs = 0L;
@@ -457,9 +461,13 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         if (event.values.length < 3) return;
         Sensor s = event.sensor;
         if (s == gyro0Sensor) {
+            latestGx0 = event.values[0];
             latestGy0 = event.values[1];
+            latestGz0 = event.values[2];
         } else if (s == gyro1Sensor) {
+            latestGx1 = event.values[0];
             latestGy1 = event.values[1];
+            latestGz1 = event.values[2];
         } else if (s == accel0Sensor) {
             latestAz0 = event.values[2];
             return;
@@ -472,7 +480,10 @@ public final class HingeVeilAccessibilityService extends AccessibilityService im
         long nowMs = SystemClock.elapsedRealtime();
         if (nowMs - lastImuForwardMs >= 18L && overlayController != null) {
             lastImuForwardMs = nowMs;
-            overlayController.onDualImuSample(nowMs, latestGy0, latestGy1, latestAz0, latestAz1);
+            overlayController.onDualImuSample(nowMs,
+                    latestGx0, latestGy0, latestGz0,
+                    latestGx1, latestGy1, latestGz1,
+                    latestAz0, latestAz1);
         }
     }
 

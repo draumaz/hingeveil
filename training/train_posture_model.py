@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Train a compact, rotation-invariant dual-IMU posture classifier on live Surface Duo
-telemetry and export weights directly to Java (PostureClassifier.java).
+Train a compact, rotation-invariant, jostle-resistant dual-IMU posture classifier
+on live Surface Duo telemetry and export weights directly to Java (PostureClassifier.java).
 
 Classes:
-  0: IDLE
+  0: IDLE             (flat rest, jostles, shakes, rigid handling, steady single-screen)
   1: CURL_BACK_RIGHT  (IMU_0 / physical right panel curling back; stationary = LEFT comp 0)
   2: CURL_BACK_LEFT   (IMU_1 / physical left panel curling back;  stationary = RIGHT comp 1)
   3: UNCURL_RIGHT     (IMU_0 / physical right panel uncurling;    stationary = LEFT comp 0)
   4: UNCURL_LEFT      (IMU_1 / physical left panel uncurling;     stationary = RIGHT comp 1)
-  5: CLOSING          (normal 180 -> 0 book fold)
+  5: CLOSING          (intentional smooth 180 -> 0 book fold; rejects jostles/shakes)
 """
 
 import csv
@@ -41,6 +41,10 @@ FEATURE_NAMES = [
     "d_az1",
     "comp_left",
     "comp_right",
+    "comm_gyro_mean",
+    "off_axis_gyro_mean",
+    "diff_std",
+    "fold_purity",
 ]
 
 WINDOW_MS = 200
@@ -68,8 +72,8 @@ def load_csv(path: str):
 
 def auto_label_rows(rows, is_idle_file: bool):
     """
-    Auto-label live capture using ground-truth composition transitions + hinge trajectory.
-    Returns (labels, episode_ids) aligned with rows.
+    Auto-label live capture using ground-truth composition transitions + clean closing trajectories.
+    Jostles/shakes (high off-axis gyro or small/reversing angle dips) stay IDLE (hard negatives).
     """
     n = len(rows)
     labels = np.zeros(n, dtype=np.int64)
@@ -83,8 +87,7 @@ def auto_label_rows(rows, is_idle_file: bool):
         prev_c = rows[i - 1]["comp"]
         new_c = rows[i]["comp"]
         if prev_c == 2 and new_c in (0, 1):
-            # Walk backward while angle > 178 or |gy0 - gy1| > 0.35 (up to 2.8s)
-            cls = 1 if new_c == 0 else 2  # stay=0 -> right curled; stay=1 -> left curled
+            cls = 1 if new_c == 0 else 2
             t_end = rows[i]["t"]
             j = i - 1
             while j >= 0 and (t_end - rows[j]["t"]) <= 2800:
@@ -98,10 +101,8 @@ def auto_label_rows(rows, is_idle_file: bool):
                 j -= 1
             ep_id += 1
         elif prev_c in (0, 1) and new_c == 2:
-            # Uncurl episode spans from start of negative gyro diff before switch until angle <= 183
-            cls = 3 if prev_c == 0 else 4  # was=0 -> right returning; was=1 -> left returning
+            cls = 3 if prev_c == 0 else 4
             t_sw = rows[i]["t"]
-            # Backward
             j = i
             while j >= 0 and (t_sw - rows[j]["t"]) <= 1500:
                 diff = rows[j]["gy0"] - rows[j]["gy1"]
@@ -111,7 +112,6 @@ def auto_label_rows(rows, is_idle_file: bool):
                 elif (t_sw - rows[j]["t"]) > 300:
                     break
                 j -= 1
-            # Forward
             j = i + 1
             while j < n and (rows[j]["t"] - t_sw) <= 1800:
                 diff = rows[j]["gy0"] - rows[j]["gy1"]
@@ -123,21 +123,39 @@ def auto_label_rows(rows, is_idle_file: bool):
                 j += 1
             ep_id += 1
 
-    # 2. Identify normal closing (angle dropping from ~170 -> 0 with gy0 - gy1 < -0.4)
-    in_close = False
-    for i in range(n):
+    # 2. Identify TRUE intentional book-closing segments:
+    # Continuous stretches where angle < 179, angle > 3, diff < -0.45, low off-axis shake,
+    # AND total angle drop over the stretch >= 40 degrees (rejects jostle dips!).
+    i = 0
+    while i < n:
         if labels[i] != 0:
+            i += 1
             continue
-        diff = rows[i]["gy0"] - rows[i]["gy1"]
-        ang = rows[i]["angle"]
-        if ang < 174.0 and ang > 5.0 and diff < -0.45:
-            if not in_close:
+        r = rows[i]
+        diff = r["gy0"] - r["gy1"]
+        off = 0.5 * (np.hypot(r["gx0"], r["gz0"]) + np.hypot(r["gx1"], r["gz1"]))
+        if 3.0 < r["angle"] <= 179.0 and diff < -0.45 and off < 0.75:
+            start = i
+            j = i
+            while j < n:
+                rj = rows[j]
+                dj = rj["gy0"] - rj["gy1"]
+                oj = 0.5 * (np.hypot(rj["gx0"], rj["gz0"]) + np.hypot(rj["gx1"], rj["gz1"]))
+                if labels[j] == 0 and 3.0 < rj["angle"] <= 179.5 and dj < -0.35 and oj < 0.85:
+                    j += 1
+                else:
+                    break
+            ang_start = rows[start]["angle"]
+            ang_end = min(rows[k]["angle"] for k in range(start, j))
+            dur_ms = rows[j - 1]["t"] - rows[start]["t"]
+            if (ang_start - ang_end) >= 40.0 and dur_ms >= 350:
                 ep_id += 1
-                in_close = True
-            labels[i] = 5
-            episodes[i] = ep_id
+                for k in range(start, j):
+                    labels[k] = 5
+                    episodes[k] = ep_id
+            i = j
         else:
-            in_close = False
+            i += 1
 
     return labels, episodes
 
@@ -153,11 +171,21 @@ def extract_features(rows):
         win = rows[start : i + 1]
         gy0 = np.array([r["gy0"] for r in win])
         gy1 = np.array([r["gy1"] for r in win])
+        diffs = gy0 - gy1
         gy0_m = float(np.mean(gy0))
         gy1_m = float(np.mean(gy1))
+        diff_m = gy0_m - gy1_m
+        diff_std = float(np.std(diffs))
         agy0 = float(np.mean(np.abs(gy0)))
         agy1 = float(np.mean(np.abs(gy1)))
         dom = (agy0 - agy1) / (agy0 + agy1 + 0.25)
+
+        comm_m = float(np.mean(0.5 * np.abs(gy0 + gy1)))
+        off_m = float(np.mean([
+            0.5 * (np.hypot(r["gx0"], r["gz0"]) + np.hypot(r["gx1"], r["gz1"]))
+            for r in win
+        ]))
+        purity = abs(diff_m) / (comm_m + off_m + diff_std + 0.25)
 
         az0_now = rows[i]["az0"]
         az1_now = rows[i]["az1"]
@@ -172,7 +200,7 @@ def extract_features(rows):
             1.0 if ang > 180.5 else 0.0,
             gy0_m,
             gy1_m,
-            gy0_m - gy1_m,
+            diff_m,
             agy0,
             agy1,
             dom,
@@ -181,33 +209,31 @@ def extract_features(rows):
             (az1_now - az1_old) / 9.81,
             1.0 if comp == 0 else 0.0,
             1.0 if comp == 1 else 0.0,
+            comm_m,
+            off_m,
+            diff_std,
+            purity,
         ]
     return X
 
 
 def augment_orientation_invariance(X, y, rng):
-    """
-    Create physics-consistent augmented samples so the classifier stays accurate
-    at any device tilt (including vertical / portrait / landscape where az0 ~= az1 ~= 0)
-    and across faster/slower fold speeds.
-    """
     X_list = [X]
     y_list = [y]
-    for scale_az in (0.0, 0.35, 0.7):
+    for scale_az in (0.0, 0.4):
         Xa = X.copy()
-        Xa[:, 8] *= scale_az   # az_diff
-        Xa[:, 9] *= scale_az   # d_az0
-        Xa[:, 10] *= scale_az  # d_az1
-        # Small realistic sensor noise
-        Xa[:, 2:7] += rng.normal(0.0, 0.04, size=Xa[:, 2:7].shape)
+        Xa[:, 8] *= scale_az
+        Xa[:, 9] *= scale_az
+        Xa[:, 10] *= scale_az
+        Xa[:, 2:7] += rng.normal(0.0, 0.03, size=Xa[:, 2:7].shape)
         X_list.append(Xa)
         y_list.append(y)
-    # Speed scaling (0.6x slower folds, 1.4x faster folds)
     for spd in (0.65, 1.35):
         Xa = X.copy()
         Xa[:, 2:7] *= spd
-        # Recompute gyro_dominance with scaled magnitudes
         Xa[:, 7] = (Xa[:, 5] - Xa[:, 6]) / (Xa[:, 5] + Xa[:, 6] + 0.25)
+        Xa[:, 13:16] *= spd
+        Xa[:, 16] = np.abs(Xa[:, 4]) / (Xa[:, 13] + Xa[:, 14] + Xa[:, 15] + 0.25)
         X_list.append(Xa)
         y_list.append(y)
     return np.vstack(X_list), np.concatenate(y_list)
@@ -219,7 +245,7 @@ def softmax(z):
     return e / np.sum(e, axis=1, keepdims=True)
 
 
-def fit_mlp(X, y, hidden=16, lr=0.08, reg=3e-3, epochs=900, seed=42):
+def fit_mlp(X, y, hidden=20, lr=0.10, reg=3e-3, epochs=400, seed=42):
     rng = np.random.default_rng(seed)
     mean = X.mean(axis=0)
     std = X.std(axis=0) + 1e-6
@@ -228,9 +254,10 @@ def fit_mlp(X, y, hidden=16, lr=0.08, reg=3e-3, epochs=900, seed=42):
     n, d = Xs.shape
     k = len(CLASSES)
 
-    # Inverse-frequency class weights so rare transitions have equal importance to IDLE
+    # Balanced class weights, with extra weight on IDLE (1.8x) to crush false positives on jostles
     counts = np.bincount(y, minlength=k).astype(np.float64)
     cw = np.where(counts > 0, n / (k * np.maximum(counts, 1.0)), 0.0)
+    cw[0] *= 1.8
     sample_w = cw[y]
     sample_w /= np.mean(sample_w)
 
@@ -239,7 +266,6 @@ def fit_mlp(X, y, hidden=16, lr=0.08, reg=3e-3, epochs=900, seed=42):
     W2 = rng.normal(0.0, np.sqrt(2.0 / hidden), size=(hidden, k))
     b2 = np.zeros(k)
 
-    # Adam optimizer
     params = [W1, b1, W2, b2]
     m = [np.zeros_like(p) for p in params]
     v = [np.zeros_like(p) for p in params]
@@ -294,7 +320,7 @@ def export_java(model, out_path: str):
 import java.util.Arrays;
 
 /**
- * Trained dual-IMU posture & moving-panel classifier for Surface Duo 1.
+ * Trained dual-IMU posture, moving-panel & jostle-rejection classifier for Surface Duo 1.
  *
  * Auto-generated by training/train_posture_model.py from live Surface Duo dual-IMU
  * telemetry (Accelerometer_0/1 + Gyroscope_0/1 + Hinge Angle + Composition).
@@ -303,7 +329,7 @@ import java.util.Arrays;
  *   IMU_0 (Accel_0, Gyro_0) -> Physical RIGHT panel (duo_display_composition = 1)
  *   IMU_1 (Accel_1, Gyro_1) -> Physical LEFT  panel (duo_display_composition = 0)
  *
- * Model: 13 -> {h} (tanh) -> {k} (softmax) MLP (~{(d*h + h + h*k + k)} float weights, <5 us/inference).
+ * Model: {d} -> {h} (tanh) -> {k} (softmax) MLP (~{(d*h + h + h*k + k)} float weights, <6 us/inference).
  */
 public final class PostureClassifier {{
     public static final int CLASS_IDLE = 0;
@@ -311,7 +337,7 @@ public final class PostureClassifier {{
     public static final int CLASS_CURL_BACK_LEFT = 2;  // Physical LEFT panel curling back  (stationary = RIGHT / 1)
     public static final int CLASS_UNCURL_RIGHT = 3;    // Physical RIGHT panel uncurling    (stationary = LEFT / 0)
     public static final int CLASS_UNCURL_LEFT = 4;     // Physical LEFT panel uncurling     (stationary = RIGHT / 1)
-    public static final int CLASS_CLOSING = 5;         // Normal 180 -> 0 book close
+    public static final int CLASS_CLOSING = 5;         // Intentional smooth 180 -> 0 book close
 
     public static final int NUM_FEATURES = {d};
     public static final int NUM_HIDDEN = {h};
@@ -330,6 +356,10 @@ public final class PostureClassifier {{
         public float hingeGyroDiff = 0f;
         /** Gyro dominance in [-1, 1]: >0 = RIGHT panel (IMU_0) moving more, <0 = LEFT panel (IMU_1) moving more. */
         public float gyroDominance = 0f;
+        /** Ratio of clean hinge-axis relative motion to common-mode + off-axis jostle energy. */
+        public float foldPurity = 0f;
+        /** Off-axis (X/Z) gyro shake magnitude (rad/s). */
+        public float offAxisGyro = 0f;
     }}
 
     private static final float[] MEAN = {{
@@ -359,6 +389,7 @@ public final class PostureClassifier {{
     private final long[] ringT = new long[RING_CAPACITY];
     private final float[] ringGy0 = new float[RING_CAPACITY];
     private final float[] ringGy1 = new float[RING_CAPACITY];
+    private final float[] ringOff = new float[RING_CAPACITY];
     private final float[] ringAz0 = new float[RING_CAPACITY];
     private final float[] ringAz1 = new float[RING_CAPACITY];
     private int ringHead = 0;
@@ -377,14 +408,20 @@ public final class PostureClassifier {{
         lastPrediction.stationaryPhysicalPanel = -1;
         lastPrediction.hingeGyroDiff = 0f;
         lastPrediction.gyroDominance = 0f;
+        lastPrediction.foldPurity = 0f;
+        lastPrediction.offAxisGyro = 0f;
         Arrays.fill(lastPrediction.probs, 0f);
         lastPrediction.probs[CLASS_IDLE] = 1f;
     }}
 
-    public void pushImuSample(long elapsedMs, float gy0, float gy1, float az0, float az1) {{
+    public void pushImuSample(long elapsedMs,
+                              float gx0, float gy0, float gz0,
+                              float gx1, float gy1, float gz1,
+                              float az0, float az1) {{
         ringT[ringHead] = elapsedMs;
         ringGy0[ringHead] = gy0;
         ringGy1[ringHead] = gy1;
+        ringOff[ringHead] = 0.5f * ((float) Math.hypot(gx0, gz0) + (float) Math.hypot(gx1, gz1));
         ringAz0[ringHead] = az0;
         ringAz1[ringHead] = az1;
         ringHead = (ringHead + 1) % RING_CAPACITY;
@@ -407,6 +444,10 @@ public final class PostureClassifier {{
         float sumGy1 = 0f;
         float sumAbsGy0 = 0f;
         float sumAbsGy1 = 0f;
+        float sumComm = 0f;
+        float sumOff = 0f;
+        float sumDiff = 0f;
+        float sumDiffSq = 0f;
         int newestIdx = (ringHead - 1 + RING_CAPACITY) % RING_CAPACITY;
         float az0Now = ringAz0[newestIdx];
         float az1Now = ringAz1[newestIdx];
@@ -420,10 +461,15 @@ public final class PostureClassifier {{
             if (age > WINDOW_MS && used > 0) break;
             float g0 = ringGy0[idx];
             float g1 = ringGy1[idx];
+            float d = g0 - g1;
             sumGy0 += g0;
             sumGy1 += g1;
             sumAbsGy0 += Math.abs(g0);
             sumAbsGy1 += Math.abs(g1);
+            sumComm += 0.5f * Math.abs(g0 + g1);
+            sumOff += ringOff[idx];
+            sumDiff += d;
+            sumDiffSq += d * d;
             az0Old = ringAz0[idx];
             az1Old = ringAz1[idx];
             used++;
@@ -434,7 +480,12 @@ public final class PostureClassifier {{
         float gy1Mean = sumGy1 * invN;
         float agy0Mean = sumAbsGy0 * invN;
         float agy1Mean = sumAbsGy1 * invN;
-        float diff = gy0Mean - gy1Mean;
+        float diff = sumDiff * invN;
+        float diffVar = Math.max(0f, sumDiffSq * invN - diff * diff);
+        float diffStd = (float) Math.sqrt(diffVar);
+        float commMean = sumComm * invN;
+        float offMean = sumOff * invN;
+        float purity = Math.abs(diff) / (commMean + offMean + diffStd + 0.25f);
         float dom = (agy0Mean - agy1Mean) / (agy0Mean + agy1Mean + 0.25f);
 
         feat[0] = (angleDeg - 180f) / 180f;
@@ -450,6 +501,10 @@ public final class PostureClassifier {{
         feat[10] = (az1Now - az1Old) / 9.81f;
         feat[11] = currentComposition == 0 ? 1f : 0f;
         feat[12] = currentComposition == 1 ? 1f : 0f;
+        feat[13] = commMean;
+        feat[14] = offMean;
+        feat[15] = diffStd;
+        feat[16] = purity;
 
         for (int i = 0; i < NUM_FEATURES; i++) {{
             feat[i] = (feat[i] - MEAN[i]) / STD[i];
@@ -495,13 +550,14 @@ public final class PostureClassifier {{
         lastPrediction.confidence = bestProb;
         lastPrediction.hingeGyroDiff = diff;
         lastPrediction.gyroDominance = dom;
+        lastPrediction.foldPurity = purity;
+        lastPrediction.offAxisGyro = offMean;
 
         if (bestClass == CLASS_CURL_BACK_RIGHT || bestClass == CLASS_UNCURL_RIGHT) {{
             lastPrediction.stationaryPhysicalPanel = 0; // LEFT stays, RIGHT moves
         }} else if (bestClass == CLASS_CURL_BACK_LEFT || bestClass == CLASS_UNCURL_LEFT) {{
             lastPrediction.stationaryPhysicalPanel = 1; // RIGHT stays, LEFT moves
         }} else {{
-            // Tie-breaker probability mass between right-moving vs left-moving classes
             float pRightMoving = lastPrediction.probs[CLASS_CURL_BACK_RIGHT] + lastPrediction.probs[CLASS_UNCURL_RIGHT];
             float pLeftMoving = lastPrediction.probs[CLASS_CURL_BACK_LEFT] + lastPrediction.probs[CLASS_UNCURL_LEFT];
             if (Math.abs(pRightMoving - pLeftMoving) > 0.1f) {{
@@ -515,9 +571,18 @@ public final class PostureClassifier {{
     }}
 
     /**
-     * Quick helper returning the stationary physical panel (0 = LEFT, 1 = RIGHT)
-     * for a curl-back or uncurl given the latest dual-IMU window.
+     * Returns true if the dual-IMU window looks like an intentional smooth book-close
+     * rather than a jostle, shake, or rigid-body bump.
      */
+    public boolean isIntentionalClose(long nowElapsedMs, float angleDeg, int currentComposition) {{
+        if (!hasSamples()) return true; // fallback when dual IMUs are unavailable
+        Prediction p = classify(nowElapsedMs, angleDeg, currentComposition);
+        return p.predictedClass == CLASS_CLOSING
+                && p.probs[CLASS_CLOSING] >= 0.55f
+                && p.hingeGyroDiff < -0.35f
+                && p.foldPurity >= 0.45f;
+    }}
+
     public int inferStationaryPhysicalPanel(long nowElapsedMs, float angleDeg, int currentComposition,
                                             boolean isCurlBack, int fallbackSide) {{
         if (!hasSamples()) return fallbackSide;
@@ -566,11 +631,12 @@ def main():
         print("No CSV files found in", data_dir)
         return 1
 
-    X_all, y_all, ep_all = [], [], []
+    X_all, y_all, ep_all, file_tags = [], [], [], []
     ep_offset = 1
     for path in files:
+        bn = os.path.basename(path)
         rows = load_csv(path)
-        is_idle = "idle" in os.path.basename(path).lower()
+        is_idle = "idle" in bn.lower()
         X = extract_features(rows)
         y, ep = auto_label_rows(rows, is_idle)
         ep = np.where(ep > 0, ep + ep_offset, 0)
@@ -578,10 +644,12 @@ def main():
         X_all.append(X)
         y_all.append(y)
         ep_all.append(ep)
+        file_tags.extend([bn] * len(rows))
 
     X = np.vstack(X_all)
     y = np.concatenate(y_all)
     ep = np.concatenate(ep_all)
+    file_tags = np.array(file_tags)
 
     print("Dataset summary:")
     for c, name in enumerate(CLASSES):
@@ -589,7 +657,6 @@ def main():
         eps = sorted(set(int(e) for e in ep[y == c] if e > 0))
         print(f"  [{c}] {name:16s}: {cnt:4d} frames (episodes: {eps})")
 
-    # Leave-one-episode-out cross-validation on all non-IDLE gesture episodes
     rng = np.random.default_rng(123)
     unique_eps = sorted(set(int(e) for e in ep if e > 0))
     ep_correct = 0
@@ -602,10 +669,9 @@ def main():
         mask_val = ep == hold_ep
         mask_tr = ~mask_val
         X_tr, y_tr = augment_orientation_invariance(X[mask_tr], y[mask_tr], rng)
-        model_cv = fit_mlp(X_tr, y_tr, hidden=16, lr=0.12, epochs=220, seed=42)
-        pred_val, probs_val = predict_mlp(model_cv, X[mask_val])
+        model_cv = fit_mlp(X_tr, y_tr, hidden=20, lr=0.12, epochs=220, seed=42)
+        pred_val, _ = predict_mlp(model_cv, X[mask_val])
         true_cls = int(np.bincount(y[mask_val]).argmax())
-        # Majority vote over episode frames + onset accuracy (first 300ms = 15 frames)
         maj_pred = int(np.bincount(pred_val).argmax())
         onset_pred = int(np.bincount(pred_val[:15]).argmax())
         f_acc = float(np.mean(pred_val == y[mask_val]))
@@ -623,15 +689,20 @@ def main():
     print(f"\nLOEO Summary: Episodes {ep_correct}/{ep_total} ({100.0*ep_correct/max(1,ep_total):.1f}%), "
           f"Gesture frames {frame_correct}/{frame_total} ({100.0*frame_correct/max(1,frame_total):.1f}%)")
 
-    # Train final model on full augmented dataset
     X_aug, y_aug = augment_orientation_invariance(X, y, np.random.default_rng(777))
-    final_model = fit_mlp(X_aug, y_aug, hidden=16, lr=0.10, epochs=500, seed=42)
-    pred_all, _ = predict_mlp(final_model, X)
+    final_model = fit_mlp(X_aug, y_aug, hidden=20, lr=0.10, epochs=450, seed=42)
+    pred_all, probs_all = predict_mlp(final_model, X)
     idle_fp = float(np.mean(pred_all[y == 0] != 0))
+    jostle_mask = (y == 0) & np.char.find(file_tags, "jostle") >= 0
+    jostle_close_fp = float(np.mean(
+        (pred_all[jostle_mask] == 5)
+        & (probs_all[jostle_mask, 5] >= 0.55)
+        & (X[jostle_mask, 4] < -0.35)
+        & (X[jostle_mask, 16] >= 0.45)
+    )) if np.any(jostle_mask) else 0.0
     print(f"Final model on full raw data: overall_acc={np.mean(pred_all == y)*100:.2f}%, "
-          f"IDLE false-positive rate={idle_fp*100:.2f}%")
+          f"IDLE FP={idle_fp*100:.2f}%, Jostle->CLOSING gated FP={jostle_close_fp*100:.2f}%")
 
-    # Confusion matrix
     k = len(CLASSES)
     cm = np.zeros((k, k), dtype=int)
     for t, p in zip(y, pred_all):

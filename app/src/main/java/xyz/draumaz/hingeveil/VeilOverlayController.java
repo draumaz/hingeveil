@@ -203,6 +203,11 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     private SurfaceView blurSurfaceView;
     private WindowManager.LayoutParams layoutParams;
     private boolean attached = false;
+    // Hold the current screen brightness via the overlay window while a veil/curl animation runs;
+    // window screenBrightness overrides automatic brightness until the animation window is
+    // released, after which the system's normal auto-brightness resumes.
+    private boolean brightnessLockActive = false;
+    private float lockedScreenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
     private Bitmap capturedBitmap;
     private Bitmap curlCapturedBitmap;
     private BlurPyramid curlBlurPyramid;
@@ -758,6 +763,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         long now = SystemClock.uptimeMillis();
         startTimeMs = now;
         lastFrameNanos = 0L;
+        startBrightnessLock();
         // Reversed, single-panel adaptation of the standard opening veil: live blur/dim +
         // subtle hinge-tracked 3D perspective fold + blurred wake frame + hinge gradient/crease.
         attachSinglePanelOverlay(curlStationarySide, null, null);
@@ -856,6 +862,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         state = State.PANEL_REVEAL;
         displayProgress = 0f;
         targetProgress = 1f;
+        startBrightnessLock();
         panelRevealStartMs = SystemClock.uptimeMillis() + PANEL_REVEAL_HOLD_MS;
         startTimeMs = panelRevealStartMs;
         lastFrameNanos = 0L;
@@ -906,6 +913,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         targetProgress = initialProgress;
         startTimeMs = SystemClock.uptimeMillis();
         lastFrameNanos = 0L;
+        startBrightnessLock();
         attachSinglePanelOverlay(curlStationarySide, null, null);
         applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
@@ -1046,6 +1054,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         mainHandler.post(() -> {
             hideCurtain();
             removeMainOverlay();
+            endBrightnessLock();
             powerOpenGeneration++;
             mainHandler.removeCallbacks(powerOpenDisplayCheck);
             mainHandler.removeCallbacks(powerOpenScreenshotTimeout);
@@ -1092,6 +1101,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         curl3dFadeStartMs = curlDemoStartMs - CURL_3D_FADE_MS;
         startTimeMs = curlDemoStartMs;
         lastFrameNanos = 0L;
+        startBrightnessLock();
         attachSinglePanelOverlay(curlStationarySide, bmp, pyr);
         applyCurlVisuals(displayProgress);
         Choreographer.getInstance().postFrameCallback(this);
@@ -1106,6 +1116,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         targetProgress = 1f;
         startTimeMs = SystemClock.uptimeMillis();
         lastFrameNanos = 0L;
+        startBrightnessLock();
         applyCurlVisuals(0f);
         Choreographer.getInstance().postFrameCallback(this);
         Log.d(TAG, "UNCURL preview start");
@@ -1125,6 +1136,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
 
     private void startDemoWithBitmap(Bitmap bmp) {
         dismissImmediately();
+        startBrightnessLock();
         attachOverlay(prefs.getMaxBlurPx(), 0.45f, bmp);
         if (!attached) {
             if (bmp != null) bmp.recycle();
@@ -1151,6 +1163,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
 
     private void beginTracking(float initialProgress) {
         dismissImmediately();
+        startBrightnessLock();
         float inv = 1f - clamp01(initialProgress);
         int initBlur = Math.max(1, Math.round(prefs.getMaxBlurPx() * (float) Math.pow(inv, 2.1)));
         float initDim = Math.max(0.005f, (float) Math.pow(inv, 2.6) * 0.45f);
@@ -1172,6 +1185,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     private void startTrackingOnAttachedOverlay(float initialProgress) {
+        startBrightnessLock();
         long now = SystemClock.uptimeMillis();
         state = State.TRACKING;
         targetProgress = initialProgress;
@@ -1265,6 +1279,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         Choreographer.getInstance().removeFrameCallback(this);
         state = State.POWER_CLOSING;
         previewPowerClose = false;
+        startBrightnessLock();
         powerCloseStartProgress = clamp01(displayProgress);
         displayProgress = powerCloseStartProgress;
         startTimeMs = SystemClock.uptimeMillis();
@@ -1275,6 +1290,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
 
     private void startPowerClosingWithBitmap(Bitmap bmp, float startProgress, boolean preview) {
         dismissImmediately();
+        startBrightnessLock();
         attachOverlay(1, 0.005f, bmp);
         if (!attached) {
             if (bmp != null) bmp.recycle();
@@ -1310,7 +1326,10 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 || state == State.POWER_CLOSING || wakeFrameView != null || depthSceneView != null);
         if (!reuse) {
             dismissImmediately();
+            startBrightnessLock();
             attachOverlay(1, 0.005f, null);
+        } else {
+            startBrightnessLock();
         }
         if (!attached) return;
         powerOpenGeneration++;
@@ -1394,7 +1413,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
 
     private void attachPowerOpenScene(Bitmap bmp, String logReason) {
         // Swap the dormant dark overlay for the 3D scene at progress 0 (fully dark/folded).
-        dismissImmediately();
+        dismissKeepingBrightnessLock();
+        startBrightnessLock();
         attachOverlay(1, 0.005f, bmp);
         if (!attached) {
             if (bmp != null) bmp.recycle();
@@ -1500,6 +1520,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
      */
     private void attachClosingOverlay(float currentAngle, long nowMs) {
         dismissImmediately();
+        startBrightnessLock();
         attachOverlay(1, 0.005f, null);
         if (!attached) {
             state = State.IDLE;
@@ -1578,6 +1599,7 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
             if (t >= 1f) {
                 displayProgress = 0f;
                 applyVisuals(0f, false);
+                endBrightnessLock();
                 if (previewPowerClose) {
                     previewPowerClose = false;
                     // Run the preview through the real dormant handoff so the cached-frame
@@ -1865,6 +1887,66 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         }
     }
 
+    /**
+     * Freeze the display brightness at its current value for the duration of a veil animation.
+     * Setting screenBrightness on the overlay window makes Android's DisplayPowerController pick
+     * the window-override brightness strategy instead of automatic brightness; removing the
+     * override (or the window at animation end) hands control back to auto-brightness.
+     */
+    private void startBrightnessLock() {
+        if (brightnessLockActive) return;
+        float current;
+        try {
+            int setting = Settings.System.getInt(context.getContentResolver(),
+                    Settings.System.SCREEN_BRIGHTNESS, -1);
+            if (setting < 0) {
+                return;
+            }
+            current = Math.max(0f, Math.min(1f, setting / 255f));
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not read current brightness for animation lock", t);
+            return;
+        }
+        brightnessLockActive = true;
+        lockedScreenBrightness = current;
+        applyBrightnessLockToOverlays();
+        Log.d(TAG, "Brightness locked at " + current + " until animation completes");
+    }
+
+    private void endBrightnessLock() {
+        if (!brightnessLockActive) return;
+        brightnessLockActive = false;
+        lockedScreenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+        applyBrightnessLockToOverlays();
+        Log.d(TAG, "Brightness lock released; auto-brightness resumed");
+    }
+
+    private void applyBrightnessLockToOverlays() {
+        float value = brightnessLockActive
+                ? lockedScreenBrightness : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+        if (attached && rootContainer != null && layoutParams != null && windowManager != null) {
+            if (layoutParams.screenBrightness != value) {
+                layoutParams.screenBrightness = value;
+                try {
+                    windowManager.updateViewLayout(rootContainer, layoutParams);
+                } catch (Throwable t) {
+                    Log.w(TAG, "updateViewLayout for brightness lock failed", t);
+                }
+            }
+        }
+        if (curtainAttached && curtainContainer != null && curtainLayoutParams != null
+                && windowManager != null) {
+            if (curtainLayoutParams.screenBrightness != value) {
+                curtainLayoutParams.screenBrightness = value;
+                try {
+                    windowManager.updateViewLayout(curtainContainer, curtainLayoutParams);
+                } catch (Throwable t) {
+                    Log.w(TAG, "updateViewLayout curtain brightness lock failed", t);
+                }
+            }
+        }
+    }
+
     private void attachSinglePanelOverlay(int stationarySide, Bitmap sceneBitmap, BlurPyramid pyramid) {
         removeMainOverlay();
         if (windowManager == null) {
@@ -1941,6 +2023,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 panelW, panelH, x, y, windowType, flags, PixelFormat.TRANSLUCENT);
         container.setOnTouchListener((v, event) -> true);
         lp.gravity = Gravity.TOP | Gravity.LEFT;
+        lp.screenBrightness = brightnessLockActive
+                ? lockedScreenBrightness : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         lp.setTitle("HingeVeilSinglePanel");
         container.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
@@ -2012,6 +2096,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                     windowType,
                     flags,
                     PixelFormat.TRANSLUCENT);
+            lp.screenBrightness = brightnessLockActive
+                    ? lockedScreenBrightness : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             lp.setTitle("HingeVeilCurtain");
             try {
@@ -2092,6 +2178,8 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
                 flags,
                 has3d ? PixelFormat.OPAQUE : PixelFormat.TRANSLUCENT
         );
+        lp.screenBrightness = brightnessLockActive
+                ? lockedScreenBrightness : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         lp.setTitle("HingeVeilOverlay");
         if (!has3d) {
@@ -2149,14 +2237,19 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
     }
 
     private void dismissImmediately() {
-        dismissCore(true);
+        dismissCore(true, false);
+    }
+
+    /** Replace an overlay mid-animation without releasing the brightness lock. */
+    private void dismissKeepingBrightnessLock() {
+        dismissCore(true, true);
     }
 
     private void dismissForPanelReveal() {
-        dismissCore(false);
+        dismissCore(false, true);
     }
 
-    private void dismissCore(boolean hideCurtain) {
+    private void dismissCore(boolean hideCurtain, boolean keepBrightnessLock) {
         Choreographer.getInstance().removeFrameCallback(this);
         flushFrameStat();
         powerOpenGeneration++;
@@ -2165,6 +2258,9 @@ public final class VeilOverlayController implements Choreographer.FrameCallback 
         mainHandler.removeCallbacks(idleClosePredictor);
         idleClosePredictorScheduled = false;
         closeHysteresisSinceElapsedMs = 0L;
+        if (!keepBrightnessLock) {
+            endBrightnessLock();
+        }
         state = State.IDLE;
         capturingForPowerClose = false;
         previewPowerClose = false;

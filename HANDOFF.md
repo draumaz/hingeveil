@@ -1,6 +1,6 @@
 # HingeVeil — Session Handoff
 
-_Last updated: 2026-12-17 ~20:27 PST_
+_Last updated: 2026-12-22 ~22:30 PST_
 
 ## 1. Current State
 
@@ -9,7 +9,8 @@ _Last updated: 2026-12-17 ~20:27 PST_
   - **Opening (`5° → 180°`)**: live `FLAG_DIM_BEHIND` + `FLAG_BLUR_BEHIND` (`1.35× maxBlurPx * inv^1.75`, `baseDim = inv^2.5 * 0.48f`, `SMOOTHING_RATE = 8.5f`, `0.001f` dim threshold, `1 px / 0.005` floor for zero-latency `DimmerAnimationHelper.setCurrentState()`) + **`WakeFrameView`** (GPU `RenderEffect.createBlurEffect(max(18, blurPx * 0.42f))` on the 3D book-fold perspective black frame, eliminating sharp edges) + **`HingeVeilView`** (symmetric dark 5-stop hinge-emanating gradient + pure-black hinge crease shadow).
   - **Closing (`180° → 0°`) & Test Demo**: now uses the same live non-3D opening visuals in reverse (`FLAG_DIM_BEHIND` + `FLAG_BLUR_BEHIND`, `WakeFrameView` blurred book-fold border, `HingeVeilView` gradient/crease) driven by predicted hinge angle; no hinge-close screenshot/`DepthSceneView` 3D fold. Closing starts from a completely clear frame and maps progress relative to `closingStartAngleDeg` (the angle where close detection confirmed), so late detection/confirmation no longer jumps straight into a mid-strength blur/frame; it ramps in subtly over the remaining fold. `DepthSceneView` remains only for the power-button screen off/on and the 3D demo preview.
   - **Setup**: Shizuku 13 (`dev.rikka.shizuku:api` + `provider` + `ShellUserService`/`KeyDaemonService` AIDL), Root (`su`), and manual Accessibility Settings. Power-button screen off/on takeover requires root or Shizuku; screen-on dormant reveal works without either.
-- Latest APK built cleanly (`./gradlew assembleDebug` -> `app/build/outputs/apk/debug/app-debug.apk`).
+  - **Brightness hold during animations**: `VeilOverlayController` pins display brightness to the current `Settings.System.SCREEN_BRIGHTNESS` value through `WindowManager.LayoutParams.screenBrightness` on every veil/curtain/single-panel overlay while an animation runs (`startBrightnessLock()` / `endBrightnessLock()`), so `DisplayPowerController` uses the window-override brightness strategy and auto-brightness cannot change brightness mid-animation; auto-brightness resumes when the animation completes and the lock/window is released. Verified live with `dumpsys display` (`mWindowManagerBrightnessOverride` with tag `HingeVeilOverlay` / `HingeVeilSinglePanel` during Demo/Curl/Power previews, `NaN` after completion).
+- Latest APK built cleanly (`./gradlew assembleDebug` -> `app/build/outputs/apk/debug/app-debug.apk`) and installed on the Duo (`xyz.draumaz.hingeveil`, `lastUpdateTime=2026-12-22 22:26:46`).
 
 ## 1b. Power-Button Screen Off/On Takeover
 
